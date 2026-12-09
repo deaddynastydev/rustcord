@@ -109,11 +109,6 @@ pub enum Frame {
         /// Opaque signaling bytes.
         payload: Vec<u8>,
     },
-    /// A raw IPv4 datagram exchanged between TUN peers of the virtual LAN.
-    IpPacket {
-        /// Complete IPv4 packet (header + payload).
-        data: Vec<u8>,
-    },
     /// Application-level ping with an echo nonce.
     Ping {
         /// Echo value.
@@ -123,6 +118,20 @@ pub enum Frame {
     Pong {
         /// Echo value.
         nonce: u64,
+    },
+    /// A raw IPv4 datagram exchanged between TUN peers of the virtual LAN.
+    IpPacket {
+        /// Complete IPv4 packet (header + payload).
+        data: Vec<u8>,
+    },
+    /// One 20 ms G.711 µ-law audio packet of an active call.
+    CallAudio {
+        /// Call session id.
+        session: [u8; 16],
+        /// Monotonic packet sequence number.
+        seq: u32,
+        /// 160 µ-law bytes (8 kHz, 20 ms).
+        payload: Vec<u8>,
     },
 }
 

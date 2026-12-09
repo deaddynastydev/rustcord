@@ -122,9 +122,13 @@ pub struct ChatApp {
     composer_focus: bool,
     pending: Vec<PendingAttachment>,
     last_typing_ms: i64,
+    last_members_refresh: Instant,
 
     show_members: bool,
     show_settings: bool,
+    incoming_call: Option<NodeId>,
+    active_call: Option<NodeId>,
+    call_muted: bool,
     settings_name: String,
     settings_tenor: String,
     /// `Some(draft)` while the inline new-channel field is open.
@@ -134,6 +138,7 @@ pub struct ChatApp {
 
     gif_open: bool,
     gif_query: String,
+    gif_key_input: String,
     gif_busy: bool,
     gif_error: Option<String>,
     gif_items: Vec<gif::GifItem>,
@@ -148,12 +153,16 @@ impl ChatApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx, true);
         let data_dir = config::app_data_dir();
-        let cfg = AppConfig::load(&data_dir);
+        let mut cfg = AppConfig::load(&data_dir);
         let display_name = if cfg.display_name.trim().is_empty() {
             config::default_display_name()
         } else {
             cfg.display_name.clone()
         };
+        if cfg.display_name.trim().is_empty() {
+            cfg.display_name.clone_from(&display_name);
+            let _ = cfg.save(&data_dir);
+        }
         let (events_tx, rx) = std_mpsc::channel::<ClientEvent>();
         let mut app = Self {
             runtime: tokio::runtime::Builder::new_multi_thread()
@@ -183,14 +192,19 @@ impl ChatApp {
             composer_focus: false,
             pending: Vec::new(),
             last_typing_ms: 0,
+            last_members_refresh: Instant::now(),
             show_members: true,
             show_settings: false,
+            incoming_call: None,
+            active_call: None,
+            call_muted: false,
             settings_name: String::new(),
             settings_tenor: String::new(),
             new_channel: None,
             toasts: Vec::new(),
             gif_open: false,
             gif_query: String::new(),
+            gif_key_input: String::new(),
             gif_busy: false,
             gif_error: None,
             gif_items: Vec::new(),
@@ -306,6 +320,7 @@ impl ChatApp {
         if self.display_name.is_empty() {
             self.display_name = config::default_display_name();
         }
+        self.cfg.display_name.clone_from(&self.display_name);
     }
 
     /// Blocking bridge onto the private runtime; `None` when it never built.
@@ -364,6 +379,24 @@ impl ChatApp {
                 }
             }
             ClientEvent::Typing { .. } => {}
+            ClientEvent::IncomingCall { peer } => {
+                self.incoming_call = Some(peer);
+                let name = self.display_name_for(peer);
+                self.toast_info(format!("Входящий звонок: {name}"));
+            }
+            ClientEvent::CallActive { peer } => {
+                self.incoming_call = None;
+                self.active_call = Some(peer);
+                self.call_muted = false;
+                self.toast_info("Звонок начат");
+            }
+            ClientEvent::CallEnded { peer } => {
+                if self.incoming_call == Some(peer) || self.active_call == Some(peer) {
+                    self.incoming_call = None;
+                    self.active_call = None;
+                    self.toast_info("Звонок завершён");
+                }
+            }
             ClientEvent::AttachmentReady { meta, .. } => {
                 let id = meta.id;
                 self.blob_meta.insert(id, meta);

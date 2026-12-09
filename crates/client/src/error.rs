@@ -44,6 +44,9 @@ pub enum ClientError {
     /// TUN/VPN backend failure.
     #[error("vpn error: {0}")]
     Vpn(String),
+    /// Audio device failure during a call.
+    #[error("audio error: {0}")]
+    Audio(String),
     /// A path was expected relative to a directory that could not be
     /// represented (non-UTF-8 data dir).
     #[error("invalid path: {}", .0.display())]

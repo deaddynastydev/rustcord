@@ -1,4 +1,4 @@
-﻿//! IPv4 helpers for routing TUN packets across the overlay.
+//! IPv4 helpers for routing TUN packets across the overlay.
 //!
 //! Windows' wintun prepends a 4-byte packet-information header to every
 //! datagram; [`normalize`] accepts both prefixed and bare IPv4 packets so the
@@ -147,4 +147,3 @@ mod tests {
         assert_eq!(virtual_ip(&node), virtual_ip(&node));
     }
 }
-

@@ -15,6 +15,7 @@ use rustcord_proto::{
     derive_network_id, hex_encode, now_unix_ms,
 };
 use rustcord_store::Store;
+use rustcord_voice::{AudioEngine, ulaw};
 use rustcord_vpn as vpn;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -35,7 +36,7 @@ const SEARCH_LIMIT: usize = 100;
 /// Grace period when awaiting a clean pump shutdown before aborting it.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
-/// Events emitted by the client (`docs/OVERLAY-CLIENT.md` §2.2).
+/// Events emitted by the client (`docs/OVERLAY-CLIENT.md` Р’В§2.2).
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     /// The client finished starting up.
@@ -85,6 +86,21 @@ pub enum ClientEvent {
         /// Expiry of the indicator in unix milliseconds.
         until_ms: i64,
     },
+    /// An incoming call is ringing.
+    IncomingCall {
+        /// Caller.
+        peer: NodeId,
+    },
+    /// A call became active and audio is flowing.
+    CallActive {
+        /// Remote peer.
+        peer: NodeId,
+    },
+    /// A call ended (hangup, decline, or peer timeout).
+    CallEnded {
+        /// Remote peer.
+        peer: NodeId,
+    },
     /// A downloaded attachment finished and was verified.
     AttachmentReady {
         /// Blob metadata.
@@ -114,12 +130,84 @@ pub(crate) struct Inner {
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
     /// The optional TUN tunnel: writer plus the reader task.
     pub vpn: tokio::sync::Mutex<Option<VpnHandle>>,
+    /// The active call, if any.
+    pub call: tokio::sync::Mutex<Option<ActiveCall>>,
 }
 
 /// A running TUN tunnel.
 pub(crate) struct VpnHandle {
     writer: vpn::TunWriter,
     reader_task: JoinHandle<()>,
+}
+
+/// Call lifecycle exposed to the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStatus {
+    /// No call.
+    Idle,
+    /// An outgoing call is ringing.
+    Ringing,
+    /// An incoming call is waiting for an answer.
+    Incoming,
+    /// Audio is flowing.
+    Active,
+}
+
+/// Snapshot of the current call.
+#[derive(Debug, Clone, Copy)]
+pub struct CallSnapshot {
+    /// Remote peer.
+    pub peer: NodeId,
+    /// Current state.
+    pub status: CallStatus,
+    /// Microphone muted.
+    pub muted: bool,
+}
+
+/// Signaling messages carried inside `Frame::CallSignal`.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum CallSignal {
+    Ring,
+    Accept,
+    Decline,
+    Hangup,
+    Busy,
+}
+
+/// The single active call.
+pub(crate) struct ActiveCall {
+    peer: NodeId,
+    session: [u8; 16],
+    status: CallStatus,
+    muted: bool,
+    audio: Option<AudioEngine>,
+    task: Option<JoinHandle<()>>,
+}
+
+fn call_snapshot(call: &ActiveCall) -> CallSnapshot {
+    CallSnapshot {
+        peer: call.peer,
+        status: call.status,
+        muted: call.muted,
+    }
+}
+
+fn call_payload(signal: CallSignal) -> Vec<u8> {
+    postcard::to_allocvec(&signal).unwrap_or_default()
+}
+
+fn new_call_session() -> [u8; 16] {
+    let secret = random_network_secret();
+    let mut session = [0u8; 16];
+    session.copy_from_slice(&secret[..16]);
+    session
+}
+
+fn stop_call(call: ActiveCall) {
+    if let Some(task) = call.task {
+        task.abort();
+    }
+    drop(call.audio);
 }
 
 /// The Rustcord client: identity + store + overlay orchestration.
@@ -195,6 +283,7 @@ impl Client {
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
             vpn: tokio::sync::Mutex::new(None),
+            call: tokio::sync::Mutex::new(None),
         });
 
         let pump = tokio::spawn(pump_loop(Arc::clone(&inner), overlay_rx, shutdown_rx));
@@ -286,7 +375,10 @@ impl Client {
                 }
             }
         });
-        *guard = Some(VpnHandle { writer, reader_task });
+        *guard = Some(VpnHandle {
+            writer,
+            reader_task,
+        });
         tracing::info!(%address, "VPN tunnel enabled");
         Ok(())
     }
@@ -298,6 +390,168 @@ impl Client {
             handle.reader_task.abort();
             tracing::info!("VPN tunnel disabled");
         }
+    }
+
+    /// Starts an outgoing call. No-op when a call is already in progress.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Audio`] when the microphone/speaker cannot open.
+    pub async fn call(&self, peer: NodeId) -> Result<CallSnapshot, ClientError> {
+        let mut guard = self.inner.call.lock().await;
+        if let Some(call) = guard.as_ref() {
+            return Ok(call_snapshot(call));
+        }
+        let session = new_call_session();
+        *guard = Some(ActiveCall {
+            peer,
+            session,
+            status: CallStatus::Ringing,
+            muted: false,
+            audio: None,
+            task: None,
+        });
+        let _ = self
+            .inner
+            .overlay
+            .send(
+                peer,
+                Frame::CallSignal {
+                    session,
+                    payload: call_payload(CallSignal::Ring),
+                },
+            )
+            .await;
+        let snapshot = guard.as_ref().map_or(
+            CallSnapshot {
+                peer,
+                status: CallStatus::Ringing,
+                muted: false,
+            },
+            call_snapshot,
+        );
+        drop(guard);
+        Ok(snapshot)
+    }
+
+    /// Answers an incoming call.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Audio`] when the microphone/speaker cannot open.
+    pub async fn accept_call(&self) -> Result<(), ClientError> {
+        let mut guard = self.inner.call.lock().await;
+        let Some(call) = guard.as_mut() else {
+            return Err(ClientError::Config("нет входящего звонка".to_owned()));
+        };
+        if call.status != CallStatus::Incoming && call.status != CallStatus::Ringing {
+            return Ok(());
+        }
+        let (engine, task) = self.spawn_audio(call.peer, call.session, call.muted)?;
+        call.audio = Some(engine);
+        call.task = Some(task);
+        call.status = CallStatus::Active;
+        let peer = call.peer;
+        let session = call.session;
+        let _ = self
+            .inner
+            .overlay
+            .send(
+                peer,
+                Frame::CallSignal {
+                    session,
+                    payload: call_payload(CallSignal::Accept),
+                },
+            )
+            .await;
+        drop(guard);
+        let _ = self
+            .inner
+            .events
+            .send(ClientEvent::CallActive { peer })
+            .await;
+        Ok(())
+    }
+
+    /// Declines an incoming call.
+    pub async fn decline_call(&self) {
+        let mut guard = self.inner.call.lock().await;
+        let Some(call) = guard.take() else {
+            return;
+        };
+        let peer = call.peer;
+        let session = call.session;
+        stop_call(call);
+        drop(guard);
+        let _ = self
+            .inner
+            .overlay
+            .send(
+                peer,
+                Frame::CallSignal {
+                    session,
+                    payload: call_payload(CallSignal::Decline),
+                },
+            )
+            .await;
+        let _ = self
+            .inner
+            .events
+            .send(ClientEvent::CallEnded { peer })
+            .await;
+    }
+
+    /// Ends the active call.
+    pub async fn hangup(&self) {
+        let mut guard = self.inner.call.lock().await;
+        let Some(call) = guard.take() else {
+            return;
+        };
+        let peer = call.peer;
+        let session = call.session;
+        stop_call(call);
+        drop(guard);
+        let _ = self
+            .inner
+            .overlay
+            .send(
+                peer,
+                Frame::CallSignal {
+                    session,
+                    payload: call_payload(CallSignal::Hangup),
+                },
+            )
+            .await;
+        let _ = self
+            .inner
+            .events
+            .send(ClientEvent::CallEnded { peer })
+            .await;
+    }
+
+    /// Snapshot of the current call for the UI.
+    pub async fn call_snapshot(&self) -> Option<CallSnapshot> {
+        self.inner.call.lock().await.as_ref().map(call_snapshot)
+    }
+
+    /// Mutes or unmutes the microphone; returns the new state.
+    pub async fn set_call_muted(&self, muted: bool) -> bool {
+        let mut guard = self.inner.call.lock().await;
+        if let Some(call) = guard.as_mut() {
+            if let Some(audio) = &call.audio {
+                audio.set_muted(muted);
+            }
+            call.muted = muted;
+            return muted;
+        }
+        false
+    }
+
+    fn spawn_audio(
+        &self,
+        peer: NodeId,
+        session: [u8; 16],
+        muted: bool,
+    ) -> Result<(AudioEngine, JoinHandle<()>), ClientError> {
+        start_audio(self.inner.as_ref(), peer, session, muted)
     }
 
     /// The guild id of this network (deterministic across nodes).
@@ -357,7 +611,7 @@ impl Client {
 
     /// Validates and stores an attachment, then offers it to the network.
     ///
-    /// Image mimes (`image/…`) are decoded with the `image` crate to
+    /// Image mimes (`image/*`) are decoded with the `image` crate to
     /// validate the bytes and capture pixel dimensions; a decode failure is
     /// an error. The blob file lands at `<blobs>/<hex>` (written to a temp
     /// file first), metadata goes to the store, and the bytes are offered to
@@ -677,6 +931,120 @@ async fn emit(inner: &Inner, event: ClientEvent) {
 
 /// The event pump: translates overlay events into client events and applies
 /// remote frames to the store. Exits on shutdown or when the overlay closes.
+fn start_audio(
+    inner: &Inner,
+    peer: NodeId,
+    session: [u8; 16],
+    muted: bool,
+) -> Result<(AudioEngine, JoinHandle<()>), ClientError> {
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let engine = AudioEngine::start(move |frame| {
+        let _ = frame_tx.send(frame);
+    })
+    .map_err(|err| ClientError::Audio(err.to_string()))?;
+    engine.set_muted(muted);
+    let overlay = inner.overlay.clone();
+    let task = tokio::spawn(async move {
+        let mut seq = 0u32;
+        while let Some(payload) = frame_rx.recv().await {
+            if overlay
+                .send(
+                    peer,
+                    Frame::CallAudio {
+                        session,
+                        seq,
+                        payload,
+                    },
+                )
+                .await
+                .is_err()
+            {
+                break;
+            }
+            seq = seq.wrapping_add(1);
+        }
+    });
+    Ok((engine, task))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_call_signal(
+    inner: &Inner,
+    from: NodeId,
+    session: [u8; 16],
+    payload: &[u8],
+) -> Result<(), ClientError> {
+    let Ok(signal) = postcard::from_bytes::<CallSignal>(payload) else {
+        return Ok(());
+    };
+    match signal {
+        CallSignal::Ring => {
+            let mut guard = inner.call.lock().await;
+            if guard.is_some() {
+                drop(guard);
+                let _ = inner
+                    .overlay
+                    .send(
+                        from,
+                        Frame::CallSignal {
+                            session,
+                            payload: call_payload(CallSignal::Busy),
+                        },
+                    )
+                    .await;
+                return Ok(());
+            }
+            *guard = Some(ActiveCall {
+                peer: from,
+                session,
+                status: CallStatus::Incoming,
+                muted: false,
+                audio: None,
+                task: None,
+            });
+            drop(guard);
+            let _ = inner
+                .events
+                .send(ClientEvent::IncomingCall { peer: from })
+                .await;
+        }
+        CallSignal::Accept => {
+            let mut guard = inner.call.lock().await;
+            let start = guard
+                .as_ref()
+                .is_some_and(|call| call.peer == from && call.status == CallStatus::Ringing);
+            if start {
+                let muted = guard.as_ref().is_some_and(|call| call.muted);
+                let (engine, task) = start_audio(inner, from, session, muted)?;
+                if let Some(call) = guard.as_mut() {
+                    call.audio = Some(engine);
+                    call.task = Some(task);
+                    call.status = CallStatus::Active;
+                }
+                drop(guard);
+                let _ = inner
+                    .events
+                    .send(ClientEvent::CallActive { peer: from })
+                    .await;
+            }
+        }
+        CallSignal::Decline | CallSignal::Hangup | CallSignal::Busy => {
+            let mut guard = inner.call.lock().await;
+            if guard.as_ref().is_some_and(|call| call.peer == from) {
+                if let Some(call) = guard.take() {
+                    stop_call(call);
+                }
+                drop(guard);
+                let _ = inner
+                    .events
+                    .send(ClientEvent::CallEnded { peer: from })
+                    .await;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn pump_loop(
     inner: Arc<Inner>,
     mut overlay_rx: mpsc::Receiver<OverlayEvent>,
@@ -740,6 +1108,17 @@ async fn handle_overlay_event(inner: &Inner, event: OverlayEvent) -> Result<(), 
         }
         OverlayEvent::PeerDown { node, .. } => {
             let _ = inner.store.remove_peer(&node);
+            let mut guard = inner.call.lock().await;
+            if guard.as_ref().is_some_and(|call| call.peer == node) {
+                if let Some(call) = guard.take() {
+                    stop_call(call);
+                }
+                drop(guard);
+                let _ = inner
+                    .events
+                    .send(ClientEvent::CallEnded { peer: node })
+                    .await;
+            }
             emit(inner, ClientEvent::PeerDown { node }).await;
         }
         OverlayEvent::Frame { from, frame } => handle_frame(inner, from, frame).await?,
@@ -787,6 +1166,7 @@ async fn receive_message(
 }
 
 /// Applies one remote frame to the store and mirrors it as client events.
+#[allow(clippy::too_many_lines)]
 async fn handle_frame(inner: &Inner, from: NodeId, frame: Frame) -> Result<(), ClientError> {
     match frame {
         Frame::SendMessage { channel, message } => {
@@ -873,10 +1253,28 @@ async fn handle_frame(inner: &Inner, from: NodeId, frame: Frame) -> Result<(), C
                 tracing::debug!(%err, "TUN write failed");
             }
         }
+        Frame::CallSignal { session, payload } => {
+            handle_call_signal(inner, from, session, &payload).await?;
+        }
+        Frame::CallAudio {
+            session,
+            seq,
+            payload,
+        } => {
+            let mut guard = inner.call.lock().await;
+            if let Some(call) = guard.as_mut()
+                && call.status == CallStatus::Active
+                && call.peer == from
+                && call.session == session
+                && let Some(audio) = &call.audio
+            {
+                audio.play(&ulaw::decode(&payload));
+            }
+            let _ = seq;
+        }
         Frame::BlobChunk { .. }
         | Frame::BlobRequest { .. }
         | Frame::ChannelSync { .. }
-        | Frame::CallSignal { .. }
         | Frame::Ping { .. }
         | Frame::Pong { .. } => {}
     }

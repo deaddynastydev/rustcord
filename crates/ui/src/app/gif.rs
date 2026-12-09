@@ -1,4 +1,4 @@
-﻿//! Tenor GIF picker: search, previews, and attachment download.
+//! Tenor GIF picker: search, previews, and attachment download.
 //!
 //! All network work happens on detached threads; the UI thread only polls the
 //! result channels once per frame, so the picker never blocks rendering.
@@ -32,6 +32,9 @@ impl ChatApp {
     pub(crate) fn open_gif_picker(&mut self) {
         self.gif_open = true;
         self.gif_error = None;
+        if self.gif_key_input.trim().is_empty() {
+            self.gif_key_input = self.cfg.tenor_key.clone().unwrap_or_default();
+        }
         if self.gif_items.is_empty() && !self.gif_busy {
             self.start_gif_search();
         }
@@ -61,7 +64,7 @@ impl ChatApp {
                 }
                 Err(std_mpsc::TryRecvError::Disconnected) => {
                     self.gif_busy = false;
-                    self.gif_error = Some("Р СџР С•Р С‘РЎРѓР С” GIF Р С—РЎР‚Р ВµРЎР‚Р Р†Р В°Р Р…".to_owned());
+                    self.gif_error = Some("Поиск GIF прерван".to_owned());
                 }
             }
         }
@@ -71,16 +74,14 @@ impl ChatApp {
                 Ok(Ok(bytes)) => {
                     self.push_attachment("tenor.gif", "image/gif", bytes);
                     self.gif_open = false;
-                    self.toast_info(
-                        "GIF Р Т‘Р С•Р В±Р В°Р Р†Р В»Р ВµР Р… РІР‚вЂќ Р С•РЎвЂљР С—РЎР‚Р В°Р Р†РЎРЉРЎвЂљР Вµ РЎРѓР С•Р С•Р В±РЎвЂ°Р ВµР Р…Р С‘Р Вµ",
-                    );
+                    self.toast_info("GIF добавлен — отправьте сообщение");
                 }
                 Ok(Err(err)) => self.gif_error = Some(err),
                 Err(std_mpsc::TryRecvError::Empty) => {
                     self.gif_download_rx = Some(rx);
                 }
                 Err(std_mpsc::TryRecvError::Disconnected) => {
-                    self.gif_error = Some("Р СњР Вµ РЎС“Р Т‘Р В°Р В»Р С•РЎРѓРЎРЉ Р В·Р В°Р С–РЎР‚РЎС“Р В·Р С‘РЎвЂљРЎРЉ GIF".to_owned());
+                    self.gif_error = Some("Не удалось загрузить GIF".to_owned());
                 }
             }
         }
@@ -92,27 +93,64 @@ impl ChatApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("GIF Р’В· Tenor")
+        egui::Window::new("GIF · Tenor")
             .open(&mut open)
             .resizable(true)
             .default_size([780.0, 620.0])
             .min_width(520.0)
             .show(ctx, |ui| {
+                let has_key = self
+                    .cfg
+                    .tenor_key
+                    .as_deref()
+                    .is_some_and(|key| !key.trim().is_empty());
+                if !has_key {
+                    ui.label(
+                        egui::RichText::new(
+                            "Нужен бесплатный ключ Tenor (developers.google.com/tenor) — вставьте его сюда:",
+                        )
+                        .color(theme::MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.gif_key_input)
+                                .hint_text("Ключ Tenor")
+                                .desired_width(380.0),
+                        );
+                        if ui.button("Сохранить ключ").clicked() {
+                            let key = self.gif_key_input.trim().to_owned();
+                            if key.is_empty() {
+                                self.gif_error = Some("Ключ пуст".to_owned());
+                            } else {
+                                self.cfg.tenor_key = Some(key);
+                                match self.cfg.save(&self.data_dir) {
+                                    Ok(()) => {
+                                        self.gif_error = None;
+                                        self.start_gif_search();
+                                    }
+                                    Err(err) => self.gif_error = Some(err),
+                                }
+                            }
+                        }
+                    });
+                    ui.separator();
+                }
+
                 ui.horizontal(|ui| {
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.gif_query)
-                            .hint_text("Р СњР В°Р в„–РЎвЂљР С‘ GIFРІР‚В¦")
+                            .hint_text("Найти GIF…")
                             .desired_width(360.0),
                     );
                     let enter =
                         response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("Р СњР В°Р в„–РЎвЂљР С‘").clicked() || enter {
+                    if ui.button("Найти").clicked() || enter {
                         self.start_gif_search();
                     }
                     if self.gif_busy {
                         ui.spinner();
                     }
-                    if ui.button("Р СћРЎР‚Р ВµР Р…Р Т‘РЎвЂ№").clicked() {
+                    if ui.button("Тренды").clicked() {
                         self.gif_query.clear();
                         self.start_gif_search();
                     }
@@ -128,10 +166,7 @@ impl ChatApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.gif_items.is_empty() && !self.gif_busy {
-                            ui.label(
-                                egui::RichText::new("Р СњР С‘РЎвЂЎР ВµР С–Р С• Р Р…Р Вµ Р Р…Р В°Р в„–Р Т‘Р ВµР Р…Р С•")
-                                    .color(theme::MUTED),
-                            );
+                            ui.label(egui::RichText::new("Ничего не найдено").color(theme::MUTED));
                         }
                         let mut clicked = None;
                         ui.horizontal_wrapped(|ui| {
@@ -146,7 +181,8 @@ impl ChatApp {
                                     .on_hover_text(item.title.clone())
                                 } else {
                                     ui.add(
-                                        egui::Button::new("GIF").min_size(egui::vec2(170.0, 170.0)),
+                                        egui::Button::new("GIF")
+                                            .min_size(egui::vec2(170.0, 170.0)),
                                     )
                                 };
                                 if response.clicked() {
@@ -176,8 +212,7 @@ impl ChatApp {
             .clone()
             .filter(|key| !key.trim().is_empty())
         else {
-            self.gif_error =
-                Some("Р вЂќР С•Р В±Р В°Р Р†РЎРЉРЎвЂљР Вµ Р С”Р В»РЎР‹РЎвЂЎ Tenor Р Р† Р Р…Р В°РЎРѓРЎвЂљРЎР‚Р С•Р в„–Р С”Р В°РЎвЂ¦".to_owned());
+            self.gif_error = Some("Добавьте ключ Tenor в настройках".to_owned());
             self.gif_open = true;
             return;
         };
@@ -222,12 +257,12 @@ fn search_gifs(key: &str, query: &str) -> Result<Vec<GifItemData>, String> {
 }
 
 fn download_https(url: &str) -> Result<Vec<u8>, String> {
-    let (host, path) = helpers::split_https_url(url)
-        .ok_or_else(|| format!("Р СњР ВµР В±Р ВµР В·Р С•Р С—Р В°РЎРѓР Р…РЎвЂ№Р в„– Р В°Р Т‘РЎР‚Р ВµРЎРѓ: {url}"))?;
+    let (host, path) =
+        helpers::split_https_url(url).ok_or_else(|| format!("Небезопасный адрес: {url}"))?;
     http_get(host, path).map_err(|err| err.to_string())
 }
 
-fn texture_from_bytes(ctx: &egui::Context, id: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+fn texture_from_bytes(ctx: &egui::Context, key: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
     if bytes.is_empty() {
         return None;
     }
@@ -237,6 +272,5 @@ fn texture_from_bytes(ctx: &egui::Context, id: &str, bytes: &[u8]) -> Option<egu
         usize::try_from(decoded.height()).ok()?,
     ];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, decoded.as_raw());
-    Some(ctx.load_texture(format!("tenor-{id}"), color, egui::TextureOptions::LINEAR))
+    Some(ctx.load_texture(format!("tenor-{key}"), color, egui::TextureOptions::LINEAR))
 }
-

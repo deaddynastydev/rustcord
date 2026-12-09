@@ -19,7 +19,8 @@ Discord-подобный мессенджер на Rust с собственно�
 | `rustcord-ui` / `rustcord-app` — интерфейс на egui, GIF-модалка, анимация | готово |
 | `rustcord-relay` — self-hosted релей для NAT/офлайна | готово |
 | `rustcord-vpn` — TUN (wintun / `/dev/net/tun`), нужны права администратора | готово (Windows/Linux) |
-| WebRTC (голос/видео/экран, `str0m`) | план |
+| `rustcord-voice` — звонки: G.711 µ-law + cpal, поверх шифрованного оверлея | готово (beta) |
+| WebRTC-транспорт (ICE/SRTP, `str0m`), видео и шаринг экрана 720p60 | план |
 
 ## Почему так
 

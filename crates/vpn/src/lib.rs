@@ -1,4 +1,4 @@
-﻿//! TUN backend for Rustcord's virtual LAN.
+//! TUN backend for Rustcord's virtual LAN.
 //!
 //! On Windows this creates a Wintun adapter (requires `wintun.dll` next to the
 //! executable and administrator rights); on Linux it opens `/dev/net/tun`.
@@ -91,8 +91,8 @@ mod platform {
                 .mtu(config.mtu)
                 .up();
 
-            let device = tun::create_as_async(&tun_config)
-                .map_err(|err| VpnError::Open(err.to_string()))?;
+            let device =
+                tun::create_as_async(&tun_config).map_err(|err| VpnError::Open(err.to_string()))?;
             let buffer_size = usize::from(config.mtu) + tun::PACKET_INFORMATION_LENGTH;
             let (reader, writer) = tokio::io::split(device);
             Ok(Self {
@@ -259,7 +259,3 @@ mod platform {
 }
 
 pub use platform::{TunDevice, TunReader, TunWriter};
-
-
-
-

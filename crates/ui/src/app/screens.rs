@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use eframe::egui;
 use rustcord_media::Clipboard;
-use rustcord_proto::{BlobId, BlobKind, Message, PresenceStatus};
+use rustcord_proto::{BlobId, BlobKind, Message, NodeId, PresenceStatus};
 
 use super::{ChatApp, REPAINT_AFTER, Screen, TOAST_TTL};
 use crate::{helpers, theme};
@@ -17,6 +17,10 @@ impl eframe::App for ChatApp {
         self.handle_dropped_files(ui.ctx());
         self.pump_events();
         self.poll_gif(ui.ctx());
+        if self.last_members_refresh.elapsed() >= std::time::Duration::from_secs(2) {
+            self.last_members_refresh = Instant::now();
+            self.refresh_members();
+        }
         match self.screen {
             Screen::Setup => self.setup_screen(ui),
             Screen::Invite => self.invite_screen(ui),
@@ -27,6 +31,7 @@ impl eframe::App for ChatApp {
             self.settings_window(ui.ctx());
         }
         self.gif_modal(ui.ctx());
+        self.call_widgets(ui.ctx());
         ui.ctx().request_repaint_after(REPAINT_AFTER);
     }
 }
@@ -353,6 +358,10 @@ impl ChatApp {
                                 egui::RichText::new(name).color(theme::MUTED)
                             };
                             ui.label(text);
+                            if ui.small_button("📞").on_hover_text("Позвонить").clicked()
+                            {
+                                self.start_call(member.node);
+                            }
                         });
                     }
                 });
@@ -633,18 +642,8 @@ impl ChatApp {
 
     /// GIF button: disabled without a Tenor key (modal comes later).
     fn gif_button(&mut self, ui: &mut egui::Ui) {
-        let has_key = self
-            .cfg
-            .tenor_key
-            .as_deref()
-            .is_some_and(|key| !key.trim().is_empty());
-        if has_key {
-            if ui.button("GIF").clicked() {
-                self.open_gif_picker();
-            }
-        } else {
-            ui.add_enabled(false, egui::Button::new("GIF"))
-                .on_disabled_hover_text("Нужен ключ Tenor в настройках");
+        if ui.button("GIF").clicked() {
+            self.open_gif_picker();
         }
     }
 
@@ -693,6 +692,105 @@ impl ChatApp {
             Ok(true) => self.toast_info("VPN включён: узел доступен по 10.144.x.y"),
             Ok(false) => self.toast_info("VPN выключен"),
             Err(err) => self.toast_error(format!("VPN: {err} (нужны права администратора)")),
+        }
+    }
+
+    /// Incoming-call dialog and the active-call bar.
+    fn call_widgets(&mut self, ctx: &egui::Context) {
+        if let Some(peer) = self.incoming_call {
+            let name = self.display_name_for(peer);
+            egui::Window::new("Входящий звонок")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, -120.0])
+                .show(ctx, |ui| {
+                    ui.label(format!("{name} звонит"));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Принять").clicked() {
+                            self.accept_call();
+                        }
+                        if ui.button("Отклонить").clicked() {
+                            self.decline_call();
+                        }
+                    });
+                });
+        }
+        if let Some(peer) = self.active_call {
+            let name = self.display_name_for(peer);
+            egui::Area::new(egui::Id::new("rustcord_call_bar"))
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 8.0])
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(theme::PANEL)
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("📞 {name}"));
+                                let mute = if self.call_muted {
+                                    "🔇 Вкл. микрофон"
+                                } else {
+                                    "🔊 Выкл. микрофон"
+                                };
+                                if ui.button(mute).clicked() {
+                                    self.toggle_call_mute();
+                                }
+                                if ui.button("Завершить").clicked() {
+                                    self.hangup_call();
+                                }
+                            });
+                        });
+                });
+        }
+    }
+
+    fn start_call(&mut self, peer: NodeId) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        match self.run_ok(client.call(peer)) {
+            Ok(snapshot) => {
+                self.active_call = Some(snapshot.peer);
+                self.call_muted = snapshot.muted;
+            }
+            Err(err) => self.toast_error(format!("Звонок: {err}")),
+        }
+    }
+
+    fn accept_call(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        match self.run_ok(client.accept_call()) {
+            Ok(()) => {
+                self.incoming_call = None;
+                self.toast_info("Звонок принят");
+            }
+            Err(err) => self.toast_error(format!("Звонок: {err}")),
+        }
+    }
+
+    fn decline_call(&mut self) {
+        if let Some(client) = self.client.clone() {
+            let _ = self.block_on(client.decline_call());
+        }
+        self.incoming_call = None;
+        self.active_call = None;
+    }
+
+    fn hangup_call(&mut self) {
+        if let Some(client) = self.client.clone() {
+            let _ = self.block_on(client.hangup());
+        }
+        self.active_call = None;
+        self.incoming_call = None;
+    }
+
+    fn toggle_call_mute(&mut self) {
+        let muted = !self.call_muted;
+        if let Some(client) = self.client.clone() {
+            self.call_muted = self.block_on(client.set_call_muted(muted)).unwrap_or(muted);
         }
     }
 
@@ -748,11 +846,18 @@ impl ChatApp {
     /// Persists the settings modal into the config file.
     fn save_settings(&mut self) {
         self.cfg.display_name = self.settings_name.trim().to_string();
+        if self.cfg.display_name.is_empty() {
+            self.cfg.display_name = crate::config::default_display_name();
+        }
         let key = self.settings_tenor.trim().to_string();
         self.cfg.tenor_key = if key.is_empty() { None } else { Some(key) };
         match self.cfg.save(&self.data_dir) {
             Ok(()) => {
                 self.display_name = self.cfg.display_name.clone();
+                if let Some(client) = self.client.clone() {
+                    let _ = self.block_on(client.set_presence(PresenceStatus::Online));
+                }
+                self.refresh_members();
                 self.toast_info("Настройки сохранены");
                 self.show_settings = false;
             }
