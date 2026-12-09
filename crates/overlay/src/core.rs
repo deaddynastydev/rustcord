@@ -55,6 +55,9 @@ pub(crate) enum Command {
         addr: SocketAddr,
         reply: tokio::sync::oneshot::Sender<Result<(), OverlayError>>,
     },
+    Rediscover {
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
     Shutdown {
         reply: tokio::sync::oneshot::Sender<()>,
     },
@@ -443,6 +446,13 @@ impl Core {
             Command::ConnectEndpoint { addr, reply } => {
                 let res = self.connect_endpoint(addr).await;
                 let _ = reply.send(res);
+            }
+            Command::Rediscover { reply } => {
+                self.last_discovery = Instant::now()
+                    .checked_sub(discovery::DISCOVERY_INTERVAL)
+                    .unwrap_or_else(Instant::now);
+                self.run_discovery().await;
+                let _ = reply.send(());
             }
             Command::Shutdown { reply } => {
                 // Defensive: the run loop handles Shutdown; reach this arm

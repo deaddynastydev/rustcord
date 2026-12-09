@@ -270,6 +270,14 @@ impl OverlayHandle {
         rx.await.map_err(|_| OverlayError::Shutdown)?
     }
 
+    /// Forces an immediate discovery round (multicast and bootstrap probing).
+    pub async fn rediscover(&self) {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if self.cmd.send(Command::Rediscover { reply }).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+
     /// Stops all tasks, emits [`OverlayEvent::PeerDown`] with
     /// [`DownReason::Closed`] for every known peer, and closes the socket.
     pub async fn shutdown(&self) {

@@ -136,6 +136,9 @@ pub struct ChatApp {
     screen_sharing: bool,
     screen_texture: Option<egui::TextureHandle>,
     screen_last_seq: u32,
+    show_diagnostics: bool,
+    diagnostics: Option<rustcord_client::Diagnostics>,
+    last_error: Option<String>,
     settings_name: String,
     settings_tenor: String,
     settings_light: bool,
@@ -217,6 +220,9 @@ impl ChatApp {
             screen_sharing: false,
             screen_texture: None,
             screen_last_seq: 0,
+            show_diagnostics: false,
+            diagnostics: None,
+            last_error: None,
             settings_name: String::new(),
             settings_tenor: String::new(),
             settings_light: false,
@@ -268,7 +274,15 @@ impl ChatApp {
         let client = match runtime.block_on(Client::start(cfg, tokio_tx)) {
             Ok(client) => client,
             Err(err) => {
-                self.toast_error(format!("Не удалось подключиться к сети: {err}"));
+                let message = err.to_string();
+                let hint = if message.to_lowercase().contains("bind")
+                    || message.to_lowercase().contains("address")
+                {
+                    " — порт 47811 занят? закройте другие копии Rustcord"
+                } else {
+                    ""
+                };
+                self.toast_error(format!("Не удалось подключиться к сети: {message}{hint}"));
                 return;
             }
         };
@@ -424,6 +438,7 @@ impl ChatApp {
                 self.texture_missing.remove(&id);
             }
             ClientEvent::Error { context, message } => {
+                self.last_error = Some(format!("{context}: {message}"));
                 self.toast_error(format!("{context}: {message}"));
             }
         }

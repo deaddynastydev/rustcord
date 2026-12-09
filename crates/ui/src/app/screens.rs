@@ -37,6 +37,7 @@ impl eframe::App for ChatApp {
         }
         self.gif_modal(ui.ctx());
         self.call_widgets(ui.ctx());
+        self.diagnostics_window(ui.ctx());
         ui.ctx().request_repaint_after(if self.screen_viewer {
             std::time::Duration::from_millis(16)
         } else {
@@ -1035,6 +1036,83 @@ impl ChatApp {
         }
     }
 
+    /// Network diagnostics: peers, RTT, protocol, reconnect.
+    fn diagnostics_window(&mut self, ctx: &egui::Context) {
+        if !self.show_diagnostics {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Диагностика сети")
+            .open(&mut open)
+            .default_width(500.0)
+            .show(ctx, |ui| {
+                if let Some(diagnostics) = self.diagnostics.clone() {
+                    ui.monospace(format!("VIP: {}", diagnostics.vip));
+                    ui.monospace(format!("UDP: {}", diagnostics.local_addr));
+                    ui.monospace(format!("Протокол: v{}", diagnostics.proto_version));
+                    ui.monospace(format!("Пиров: {}", diagnostics.peers.len()));
+                    if diagnostics.peers.is_empty() {
+                        ui.colored_label(
+                            theme::DANGER,
+                            "Пиров нет: разрешите rustcord-app.exe в брандмауэре Windows, \
+                             проверьте, что оба устройства в одной сети, и нажмите «Переподключиться».",
+                        );
+                    }
+                    for peer in &diagnostics.peers {
+                        let rtt = peer
+                            .rtt_ms
+                            .map_or_else(|| "-".to_owned(), |rtt| format!("{rtt} мс"));
+                        let path = if peer.via_relay { "релей" } else { "прямо" };
+                        ui.label(format!(
+                            "• {} · {} · {} · {} · {} мс назад",
+                            peer.display_name, peer.vip, rtt, path, peer.last_seen_ms
+                        ));
+                    }
+                    ui.monospace(format!(
+                        "VPN: {}",
+                        if diagnostics.vpn_active { "вкл" } else { "выкл" }
+                    ));
+                    ui.monospace(format!(
+                        "Экран: {}",
+                        if diagnostics.screen_sharing {
+                            "делится"
+                        } else {
+                            "нет"
+                        }
+                    ));
+                } else {
+                    ui.label("Нет данных — нажмите «Обновить»");
+                }
+                if let Some(err) = self.last_error.clone() {
+                    ui.colored_label(theme::DANGER, err);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Обновить").clicked()
+                        && let Some(client) = self.client.clone()
+                    {
+                        self.diagnostics = self.block_on(client.diagnostics());
+                    }
+                    if ui.button("Переподключиться").clicked() {
+                        if let Some(client) = self.client.clone() {
+                            let _ = self.block_on(client.rediscover());
+                        }
+                        self.toast_info("Отправлен HELLO: мультикаст и bootstrap");
+                    }
+                });
+                if let Some(invite) = self.invite_uri.clone() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Инвайт")
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                    ui.monospace(invite);
+                }
+            });
+        self.show_diagnostics = open;
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
         egui::Window::new("Настройки")
@@ -1080,6 +1158,12 @@ impl ChatApp {
                         {
                             Ok(()) => self.toast_info("Ссылка скопирована"),
                             Err(err) => self.toast_error(format!("Буфер обмена недоступен: {err}")),
+                        }
+                    }
+                    if ui.button("Диагностика").clicked() {
+                        self.show_diagnostics = true;
+                        if let Some(client) = self.client.clone() {
+                            self.diagnostics = self.block_on(client.diagnostics());
                         }
                     }
                     if ui.button("Сохранить").clicked() {

@@ -32,6 +32,6 @@ mod client;
 mod sniff;
 mod state;
 
-pub use client::{CallSnapshot, CallStatus, Client, ClientEvent, VoiceRoomSnapshot};
+pub use client::{CallSnapshot, CallStatus, Client, ClientEvent, Diagnostics, VoiceRoomSnapshot};
 pub use config::ClientConfig;
 pub use error::ClientError;

@@ -240,6 +240,25 @@ struct LossStats {
     received: u32,
 }
 
+/// Network diagnostics snapshot for the UI.
+#[derive(Debug, Clone)]
+pub struct Diagnostics {
+    /// This node's overlay address.
+    pub vip: VirtualIp,
+    /// Bound UDP endpoint.
+    pub local_addr: SocketAddr,
+    /// Connected peers.
+    pub peers: Vec<PeerSnapshot>,
+    /// Wire protocol version.
+    pub proto_version: u16,
+    /// TUN tunnel state.
+    pub vpn_active: bool,
+    /// Voice room channel, if joined.
+    pub voice_channel: Option<ChannelId>,
+    /// Outgoing screen share state.
+    pub screen_sharing: bool,
+}
+
 pub(crate) struct VoiceRoom {
     channel: ChannelId,
     peers: Arc<Mutex<HashSet<NodeId>>>,
@@ -1193,6 +1212,32 @@ impl Client {
     #[must_use]
     pub async fn peers(&self) -> Vec<PeerSnapshot> {
         self.inner.overlay.peers()
+    }
+
+    /// Forces an immediate discovery round (after a network change, for
+    /// example switching Wi-Fi or resuming from sleep).
+    pub async fn rediscover(&self) {
+        self.inner.overlay.rediscover().await;
+    }
+
+    /// Collects connection diagnostics for the UI.
+    #[must_use]
+    pub async fn diagnostics(&self) -> Diagnostics {
+        Diagnostics {
+            vip: self.vip(),
+            local_addr: self.local_addr(),
+            peers: self.inner.overlay.peers(),
+            proto_version: rustcord_proto::PROTO_VERSION,
+            vpn_active: self.inner.vpn.lock().await.is_some(),
+            voice_channel: self
+                .inner
+                .room
+                .lock()
+                .await
+                .as_ref()
+                .map(|room| room.channel),
+            screen_sharing: self.inner.screen.lock().await.is_some(),
+        }
     }
 
     /// The blob file path when the blob has been fully received (or sent).
