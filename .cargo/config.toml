@@ -1,0 +1,6 @@
+# Reproducible Windows GNU build settings.
+# The rustc windows-gnu target needs dlltool to generate import libraries for
+# crates that use raw-dylib (windows-rs, winit, arboard, xcap, ...).
+# A portable copy lives outside the repo so nothing machine-specific is committed.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "dlltool=C:/Users/AraOnTheChill/.rustcord-tools/bin/dlltool.exe"]

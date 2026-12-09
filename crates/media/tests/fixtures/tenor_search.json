@@ -1,0 +1,85 @@
+{
+  "results": [
+    {
+      "id": "1234567890123456789",
+      "content_description": "Excited Cat Dance",
+      "itemurl": "https://tenor.com/view/excited-cat-dance-gif-1234567890123456789",
+      "tags": ["cat", "dance", "excited"],
+      "created": 1698765432.123,
+      "media_formats": {
+        "gif": {
+          "url": "https://media.tenor.com/AbCdEfGhIjK/excited-cat-dance.gif",
+          "dims": [498, 498],
+          "duration": 3.2,
+          "size": 1892341
+        },
+        "tinygif": {
+          "url": "https://media.tenor.com/AbCdEfGhIjK/excited-cat-dance-tiny.gif",
+          "dims": [220, 220],
+          "duration": 3.2,
+          "size": 148233
+        },
+        "preview": {
+          "url": "https://media.tenor.com/AbCdEfGhIjK/excited-cat-dance-preview.webp",
+          "dims": [200, 200],
+          "duration": 3.2,
+          "size": 31204
+        }
+      }
+    },
+    {
+      "id": "9876543210987654321",
+      "content_description": "Thumbs Up Baby",
+      "itemurl": "https://tenor.com/view/thumbs-up-baby-gif-9876543210987654321",
+      "tags": ["thumbs up", "baby", "yes"],
+      "created": 1700000000.5,
+      "media_formats": {
+        "gif": {
+          "url": "https://media.tenor.com/QwErTyUiOp/thumbs-up-baby.gif",
+          "dims": [498, 279],
+          "duration": 1.8,
+          "size": 994210
+        },
+        "tinygif": {
+          "url": "https://media.tenor.com/QwErTyUiOp/thumbs-up-baby-tiny.gif",
+          "dims": [220, 123],
+          "duration": 1.8,
+          "size": 76341
+        },
+        "preview": {
+          "url": "https://media.tenor.com/QwErTyUiOp/thumbs-up-baby-preview.webp",
+          "dims": [200, 112],
+          "duration": 1.8,
+          "size": 18332
+        }
+      }
+    },
+    {
+      "id": "5555555555555555555",
+      "content_description": "Mind Blown Dog",
+      "itemurl": "https://tenor.com/view/mind-blown-dog-gif-5555555555555555555",
+      "tags": ["dog", "mind blown", "wow"],
+      "created": 1712345678.0,
+      "media_formats": {
+        "gif": {
+          "url": "https://media.tenor.com/ZxCvBnMlKj/mind-blown-dog.gif",
+          "dims": [480, 270],
+          "duration": 2.5,
+          "size": 1234567
+        },
+        "preview": {
+          "url": "https://media.tenor.com/ZxCvBnMlKj/mind-blown-dog-preview.webp",
+          "dims": [200, 113],
+          "duration": 2.5,
+          "size": 22013
+        }
+      }
+    },
+    {
+      "id": "0000000000000000001",
+      "content_description": "Broken Result Without Media",
+      "media_formats": {}
+    }
+  ],
+  "next": "CABABCAFGRA"
+}

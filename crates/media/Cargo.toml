@@ -1,0 +1,31 @@
+[package]
+name = "rustcord-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Media pipeline: image sniff/normalize/thumbnail, clipboard, screenshots, Tenor GIF search"
+
+[lints]
+workspace = true
+
+[dependencies]
+rustcord-proto = { path = "../proto" }
+image = { version = "0.25", features = ["png", "jpeg", "gif", "webp"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "logging"] }
+rustls-rustcrypto = "0.1.0-pre.0"
+webpki-roots = "1.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0.21"
+tracing = "0.1"
+
+# Clipboard and screen capture are desktop-only; arboard/xcap do not build
+# for android/ios, so keep them out of those cross-compiles entirely.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+arboard = { version = "3.7", features = ["image-data"] }
+xcap = "0.9"
+
+[dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "logging"] }

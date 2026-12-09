@@ -1,0 +1,813 @@
+//! Private rendering module of [`ChatApp`]: the egui `App` entry point, the
+//! three screens (setup, invite, chat), panels, composer, and toasts.
+
+#![allow(deprecated)] // egui 0.38 deprecates `Id::new`; it remains the stable panel/area naming API here.
+
+use std::time::Instant;
+
+use eframe::egui;
+use rustcord_media::Clipboard;
+use rustcord_proto::{BlobId, BlobKind, Message, PresenceStatus};
+
+use super::{ChatApp, REPAINT_AFTER, Screen, TOAST_TTL};
+use crate::{helpers, theme};
+
+impl eframe::App for ChatApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.handle_dropped_files(ui.ctx());
+        self.pump_events();
+        self.poll_gif(ui.ctx());
+        match self.screen {
+            Screen::Setup => self.setup_screen(ui),
+            Screen::Invite => self.invite_screen(ui),
+            Screen::Chat => self.chat_screen(ui),
+        }
+        self.show_toasts(ui.ctx());
+        if self.show_settings {
+            self.settings_window(ui.ctx());
+        }
+        self.gif_modal(ui.ctx());
+        ui.ctx().request_repaint_after(REPAINT_AFTER);
+    }
+}
+
+impl ChatApp {
+    /// Files dragged onto the window become pending attachments.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path().to_path_buf();
+            let Some(name) = path.file_name().map(|os| os.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let bytes = match file.bytes() {
+                Ok(bytes) => bytes,
+                Err(_) => match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                },
+            };
+            let mime = helpers::mime_for_name(&name).to_string();
+            self.push_attachment(name, mime, bytes);
+        }
+    }
+
+    /// Welcome screen: pick a display name, create a network or join one.
+    fn setup_screen(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::BG))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(64.0);
+                    ui.heading("Rustcord");
+                    ui.label(
+                        egui::RichText::new("Приватный чат поверх шифрованной p2p-сети")
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(28.0);
+                    ui.allocate_ui(egui::vec2(400.0, 320.0), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Ваше имя");
+                            ui.add_space(8.0);
+                            ui.add_sized(
+                                [240.0, 26.0],
+                                egui::TextEdit::singleline(&mut self.display_name),
+                            );
+                        });
+                        ui.add_space(12.0);
+                        if ui
+                            .add_sized([360.0, 38.0], egui::Button::new("Создать сеть"))
+                            .clicked()
+                        {
+                            self.create_network();
+                        }
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("— или войдите по приглашению —")
+                                .small()
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(10.0);
+                        ui.add_sized(
+                            [360.0, 26.0],
+                            egui::TextEdit::singleline(&mut self.invite_input)
+                                .hint_text("rustcord://…"),
+                        );
+                        if ui
+                            .add_sized([360.0, 38.0], egui::Button::new("Войти по инвайту"))
+                            .clicked()
+                        {
+                            self.join_by_invite();
+                        }
+                    });
+                });
+            });
+    }
+
+    /// Shown right after creating a network: the shareable invite URI.
+    fn invite_screen(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::BG))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(72.0);
+                    ui.heading("Сеть создана");
+                    ui.label(
+                        egui::RichText::new("Передайте эту ссылку тем, кто должен подключиться:")
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(16.0);
+                    let invite = self.invite_uri.clone().unwrap_or_default();
+                    egui::Frame::NONE
+                        .fill(theme::INPUT)
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_max_width(640.0);
+                            ui.label(egui::RichText::new(invite.clone()).monospace());
+                        });
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(((ui.available_width() - 210.0) / 2.0).max(0.0));
+                        if ui.button("Копировать").clicked() {
+                            match Clipboard::new()
+                                .and_then(|mut clipboard| clipboard.write_text(&invite))
+                            {
+                                Ok(()) => self.toast_info("Ссылка скопирована в буфер обмена"),
+                                Err(err) => {
+                                    self.toast_error(format!("Буфер обмена недоступен: {err}"));
+                                }
+                            }
+                        }
+                        if ui.button("Продолжить").clicked() {
+                            self.screen = Screen::Chat;
+                        }
+                    });
+                });
+            });
+    }
+
+    /// The Discord-like layout: rail, channels, members, chat, composer.
+    fn chat_screen(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left(egui::Id::new("rustcord_rail"))
+            .exact_size(72.0)
+            .show(ui, |ui| self.rail_panel(ui));
+        egui::Panel::left(egui::Id::new("rustcord_channel_list"))
+            .exact_size(240.0)
+            .show(ui, |ui| self.channels_panel(ui));
+        if self.show_members {
+            egui::Panel::right(egui::Id::new("rustcord_members"))
+                .exact_size(220.0)
+                .show(ui, |ui| self.members_panel(ui));
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::BG))
+            .show(ui, |ui| self.chat_center(ui));
+    }
+
+    /// The 72 px guild rail: a guild circle and the settings gear.
+    fn rail_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::NONE
+            .fill(theme::RAIL)
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    if ui.button("⚙").clicked() {
+                        self.settings_name.clone_from(&self.cfg.display_name);
+                        self.settings_tenor = self.cfg.tenor_key.clone().unwrap_or_default();
+                        self.show_settings = true;
+                    }
+                    ui.add_space(10.0);
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+                    let painter = ui.painter();
+                    let center = rect.center();
+                    painter.circle_filled(center, 22.0, theme::ACCENT);
+                    painter.text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        "R",
+                        egui::FontId::proportional(20.0),
+                        egui::Color32::WHITE,
+                    );
+                    if response.clicked() {
+                        self.toast_info("Пока поддерживается только одна сеть");
+                    }
+                });
+            });
+    }
+
+    /// The 240 px channel column with the inline create field and user card.
+    fn channels_panel(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.strong("Rustcord");
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("ТЕКСТОВЫЕ КАНАЛЫ")
+                        .small()
+                        .strong()
+                        .color(theme::MUTED),
+                );
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt(egui::Id::new("rustcord_channels_scroll"))
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            let channels = self.channels.clone();
+                            for channel in &channels {
+                                let selected = self.selected_channel == Some(channel.id);
+                                let label = format!("# {}", channel.name);
+                                if ui.selectable_label(selected, label).clicked() {
+                                    self.select_channel(channel.id);
+                                }
+                            }
+                            self.new_channel_field(ui);
+                        });
+                    });
+                    ui.add_space(4.0);
+                    if ui.button("+ Создать канал").clicked() {
+                        self.new_channel = Some(String::new());
+                    }
+                });
+            ui.add_space(8.0);
+            ui.separator();
+            self.user_card(ui);
+        });
+    }
+
+    /// The inline `# name` field for creating a channel.
+    fn new_channel_field(&mut self, ui: &mut egui::Ui) {
+        if self.new_channel.is_none() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("#");
+            let Some(name) = self.new_channel.as_mut() else {
+                return;
+            };
+            let response = ui.add_sized(
+                [140.0, 22.0],
+                egui::TextEdit::singleline(name).hint_text("новый"),
+            );
+            let enter =
+                response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui.button("✓").clicked() || enter {
+                self.create_channel_clicked();
+            }
+            if ui.button("×").clicked() {
+                self.new_channel = None;
+            }
+        });
+    }
+
+    /// Creates a channel from the inline field (sanitized, via the client).
+    fn create_channel_clicked(&mut self) {
+        let Some(raw) = self.new_channel.take() else {
+            return;
+        };
+        let name = helpers::sanitize_channel_name(&raw);
+        if name.is_empty() {
+            self.toast_error("Введите название канала");
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        match self.run_ok(client.create_channel(name)) {
+            Ok(info) => {
+                self.refresh_channels();
+                self.select_channel(info.id);
+            }
+            Err(err) => self.toast_error(format!("Канал не создан: {err}")),
+        }
+    }
+
+    /// Bottom card of the channel column: own avatar, name, online count.
+    fn user_card(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            let key = self
+                .own_node
+                .map(|node| node.to_string())
+                .unwrap_or_default();
+            let name = self.display_name.clone();
+            avatar_circle(ui, 32.0, &key, &name);
+            ui.vertical(|ui| {
+                ui.strong(self.display_name.clone());
+                let online = self
+                    .members
+                    .iter()
+                    .filter(|member| member.status != PresenceStatus::Offline)
+                    .count();
+                ui.label(
+                    egui::RichText::new(format!("{online} в сети"))
+                        .small()
+                        .color(theme::MUTED),
+                );
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    /// The optional 220 px member list.
+    fn members_panel(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("УЧАСТНИКИ")
+                        .small()
+                        .strong()
+                        .color(theme::MUTED),
+                );
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt(egui::Id::new("rustcord_members_scroll"))
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    let members = self.members.clone();
+                    for member in &members {
+                        let key = member.node.to_string();
+                        let name = member.name.clone();
+                        let online = member.status != PresenceStatus::Offline;
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            avatar_circle(ui, 28.0, &key, &name);
+                            let dot = if online { theme::ONLINE } else { theme::MUTED };
+                            ui.label(egui::RichText::new("●").color(dot).small());
+                            let text = if online {
+                                egui::RichText::new(name)
+                            } else {
+                                egui::RichText::new(name).color(theme::MUTED)
+                            };
+                            ui.label(text);
+                        });
+                    }
+                });
+        });
+    }
+
+    /// Header, message list, and composer of the central column.
+    fn chat_center(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            self.chat_header(ui);
+            let list_height = (ui.available_height() - 110.0).max(80.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), list_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| self.message_list(ui),
+            );
+            self.composer(ui);
+            ui.add_space(8.0);
+        });
+    }
+
+    /// Channel title plus the members-panel toggle.
+    fn chat_header(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            let name = self.selected_channel_name();
+            ui.strong(format!("# {name}"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(12.0);
+                let label = if self.show_members {
+                    "Скрыть участников"
+                } else {
+                    "Участники"
+                };
+                if ui.button(label).clicked() {
+                    self.show_members = !self.show_members;
+                }
+                if ui.button("VPN").clicked() {
+                    self.toggle_vpn();
+                }
+            });
+        });
+        ui.separator();
+    }
+
+    /// Name of the selected channel, or an ellipsis placeholder.
+    fn selected_channel_name(&self) -> String {
+        self.selected_channel
+            .and_then(|id| self.channels.iter().find(|channel| channel.id == id))
+            .map_or_else(|| "…".to_string(), |channel| channel.name.clone())
+    }
+
+    /// Chronological message list, grouped like Discord, bottom-stuck.
+    fn message_list(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt(egui::Id::new("rustcord_messages"))
+            .stick_to_bottom(true)
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                for index in 0..self.messages.len() {
+                    let message = self.messages[index].clone();
+                    let grouped =
+                        index > 0 && helpers::should_group(self.messages.get(index - 1), &message);
+                    self.message_row(ui, &message, grouped);
+                }
+            });
+    }
+
+    /// One message row: 40 px avatar, author, HH:MM, body, attachments.
+    fn message_row(&mut self, ui: &mut egui::Ui, message: &Message, grouped: bool) {
+        let own = self.own_node == Some(message.author);
+        let author_key = message.author.to_string();
+        let author_name = self.display_name_for(message.author);
+        egui::Frame::NONE
+            .fill(if own {
+                theme::OWN_ROW
+            } else {
+                egui::Color32::TRANSPARENT
+            })
+            .inner_margin(egui::Margin::symmetric(12, 4))
+            .show(ui, |ui| {
+                if grouped {
+                    ui.horizontal(|ui| {
+                        ui.add_space(52.0);
+                        ui.vertical(|ui| {
+                            self.message_body(ui, message);
+                        });
+                    });
+                } else {
+                    ui.horizontal_top(|ui| {
+                        avatar_circle(ui, 40.0, &author_key, &author_name);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(author_name.clone())
+                                        .strong()
+                                        .color(helpers::avatar_color(&author_key)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(helpers::format_hhmm(message.ts_unix_ms))
+                                        .small()
+                                        .color(theme::MUTED),
+                                );
+                            });
+                            self.message_body(ui, message);
+                        });
+                    });
+                }
+            });
+        ui.add_space(2.0);
+    }
+
+    /// Message text plus its attachment views.
+    fn message_body(&mut self, ui: &mut egui::Ui, message: &Message) {
+        if !message.body.is_empty() {
+            ui.label(message.body.as_str());
+        }
+        for blob in &message.attachments {
+            self.attachment_view(ui, *blob);
+        }
+    }
+
+    /// Image thumbnails from the local blob cache, or a file chip.
+    fn attachment_view(&mut self, ui: &mut egui::Ui, blob: BlobId) {
+        if self
+            .blob_meta
+            .get(&blob)
+            .is_some_and(|meta| meta.kind == BlobKind::File)
+        {
+            if let Some(meta) = self.blob_meta.get(&blob) {
+                ui.label(format!(
+                    "📎 {} · {}",
+                    meta.name,
+                    helpers::format_size(meta.size)
+                ));
+            } else {
+                ui.label("📎 вложение");
+            }
+            return;
+        }
+        let path = self
+            .client
+            .as_ref()
+            .and_then(|client| client.blob_path(&blob));
+        let is_gif = self
+            .blob_meta
+            .get(&blob)
+            .is_some_and(|meta| meta.kind == BlobKind::Gif);
+        if is_gif && let Some(path) = path.as_ref() {
+            let uri = format!("file:///{}", path.to_string_lossy().replace('\\', "/"));
+            ui.add(egui::Image::new(uri).max_width(320.0));
+            if let Some(meta) = self.blob_meta.get(&blob) {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {}",
+                        meta.name,
+                        helpers::format_size(meta.size)
+                    ))
+                    .small()
+                    .color(theme::MUTED),
+                );
+            }
+            return;
+        }
+        let handle = self.texture_for(ui.ctx(), blob, path);
+        if let Some(handle) = handle {
+            ui.add(egui::Image::from_texture(&handle).max_width(320.0));
+            if let Some(meta) = self.blob_meta.get(&blob) {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {}",
+                        meta.name,
+                        helpers::format_size(meta.size)
+                    ))
+                    .small()
+                    .color(theme::MUTED),
+                );
+            }
+        } else if self.texture_failed.contains(&blob) {
+            ui.label("📎 вложение (файл)");
+        } else {
+            ui.label(
+                egui::RichText::new("Вложение загружается…")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            self.texture_missing.insert(blob);
+        }
+    }
+
+    /// Attachment chips, buttons, and the multiline text input.
+    fn composer(&mut self, ui: &mut egui::Ui) {
+        self.composer_chips(ui);
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("+").clicked() {
+                self.attach_files();
+            }
+            self.gif_button(ui);
+            if ui.button("📷").clicked() {
+                self.attach_screenshot();
+            }
+            self.handle_paste(ui);
+            let send_shortcut = self.composer_focus
+                && ui.input_mut(|input| {
+                    let plain_enter = input.key_pressed(egui::Key::Enter) && !input.modifiers.shift;
+                    if plain_enter {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                    }
+                    plain_enter
+                });
+            let hint = self.composer_hint();
+            let width = (ui.available_width() - 44.0).max(120.0);
+            let response = ui.add_sized(
+                [width, 36.0],
+                egui::TextEdit::multiline(&mut self.draft)
+                    .hint_text(hint)
+                    .desired_rows(1),
+            );
+            self.composer_focus = response.has_focus();
+            if response.changed() {
+                self.note_typing();
+            }
+            if ui.button("➤").clicked() || send_shortcut {
+                self.send_draft();
+            }
+        });
+    }
+
+    /// Chips for queued attachments with a remove button each.
+    fn composer_chips(&mut self, ui: &mut egui::Ui) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut removed: Vec<usize> = Vec::new();
+        let pending = self.pending.clone();
+        for (index, attachment) in pending.into_iter().enumerate() {
+            egui::Frame::NONE
+                .fill(theme::INPUT)
+                .corner_radius(6)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "📎 {} · {}",
+                                attachment.name,
+                                helpers::format_size(attachment.bytes.len() as u64)
+                            ))
+                            .small(),
+                        );
+                        if ui.button("×").clicked() {
+                            removed.push(index);
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if !removed.is_empty() {
+            let mut position = 0usize;
+            self.pending.retain(|_| {
+                let keep = !removed.contains(&position);
+                position += 1;
+                keep
+            });
+        }
+    }
+
+    /// Placeholder text of the composer, named after the channel.
+    fn composer_hint(&self) -> String {
+        let name = self.selected_channel_name();
+        format!("Сообщение в #{name}")
+    }
+
+    /// GIF button: disabled without a Tenor key (modal comes later).
+    fn gif_button(&mut self, ui: &mut egui::Ui) {
+        let has_key = self
+            .cfg
+            .tenor_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty());
+        if has_key {
+            if ui.button("GIF").clicked() {
+                self.open_gif_picker();
+            }
+        } else {
+            ui.add_enabled(false, egui::Button::new("GIF"))
+                .on_disabled_hover_text("Нужен ключ Tenor в настройках");
+        }
+    }
+
+    /// Ctrl+V with an image on the clipboard queues it as an attachment.
+    fn handle_paste(&mut self, ui: &mut egui::Ui) {
+        let paste = ui.input(|input| input.key_pressed(egui::Key::V) && input.modifiers.ctrl);
+        if !paste {
+            return;
+        }
+        match Clipboard::new().and_then(|mut clipboard| clipboard.read_image_png()) {
+            Ok(Some(png)) => {
+                let name = format!("вставленное-изображение-{}.png", helpers::now_ms());
+                self.push_attachment(name, "image/png", png);
+                // The same frame's text-paste event would also fill the draft.
+                ui.input_mut(|input| input.events.clear());
+            }
+            Ok(None) => {}
+            Err(err) => self.toast_error(format!("Буфер обмена недоступен: {err}")),
+        }
+    }
+
+    /// Modal settings: display name, Tenor key, data dir, invite copy.
+    /// Enables or disables the TUN tunnel (requires administrator rights).
+    fn toggle_vpn(&mut self) {
+        let Some(client) = self.client.clone() else {
+            self.toast_error("Сначала подключитесь к сети");
+            return;
+        };
+        let Some(runtime) = self.runtime.as_ref() else {
+            self.toast_error("Сетевая среда недоступна");
+            return;
+        };
+        let outcome = runtime.block_on(async {
+            if client.vpn_active().await {
+                client.disable_vpn().await;
+                Ok::<bool, String>(false)
+            } else {
+                client
+                    .enable_vpn()
+                    .await
+                    .map(|()| true)
+                    .map_err(|err| err.to_string())
+            }
+        });
+        match outcome {
+            Ok(true) => self.toast_info("VPN включён: узел доступен по 10.144.x.y"),
+            Ok(false) => self.toast_info("VPN выключен"),
+            Err(err) => self.toast_error(format!("VPN: {err} (нужны права администратора)")),
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        egui::Window::new("Настройки")
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Отображаемое имя");
+                ui.add_sized(
+                    [320.0, 26.0],
+                    egui::TextEdit::singleline(&mut self.settings_name),
+                );
+                ui.add_space(6.0);
+                ui.label("Ключ Tenor для GIF-поиска");
+                ui.add_sized(
+                    [320.0, 26.0],
+                    egui::TextEdit::singleline(&mut self.settings_tenor),
+                );
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Каталог данных").color(theme::MUTED));
+                ui.monospace(self.data_dir.display().to_string());
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Пригласительная ссылка").color(theme::MUTED));
+                let invite = self.invite_uri.clone().unwrap_or_default();
+                if invite.is_empty() {
+                    ui.label(egui::RichText::new("— (сеть не запущена)").color(theme::MUTED));
+                } else {
+                    ui.monospace(invite.clone());
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!invite.is_empty(), egui::Button::new("Копировать ссылку"))
+                        .clicked()
+                    {
+                        match Clipboard::new()
+                            .and_then(|mut clipboard| clipboard.write_text(&invite))
+                        {
+                            Ok(()) => self.toast_info("Ссылка скопирована"),
+                            Err(err) => self.toast_error(format!("Буфер обмена недоступен: {err}")),
+                        }
+                    }
+                    if ui.button("Сохранить").clicked() {
+                        self.save_settings();
+                    }
+                });
+            });
+        self.show_settings = open;
+    }
+
+    /// Persists the settings modal into the config file.
+    fn save_settings(&mut self) {
+        self.cfg.display_name = self.settings_name.trim().to_string();
+        let key = self.settings_tenor.trim().to_string();
+        self.cfg.tenor_key = if key.is_empty() { None } else { Some(key) };
+        match self.cfg.save(&self.data_dir) {
+            Ok(()) => {
+                self.display_name = self.cfg.display_name.clone();
+                self.toast_info("Настройки сохранены");
+                self.show_settings = false;
+            }
+            Err(err) => self.toast_error(format!("Не удалось сохранить настройки: {err}")),
+        }
+    }
+
+    /// Rounded notifications stacked in the bottom-right corner.
+    fn show_toasts(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.toasts
+            .retain(|toast| now.duration_since(toast.born) < TOAST_TTL);
+        if self.toasts.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::new("rustcord_toasts"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+            .show(ctx, |ui| {
+                for toast in &self.toasts {
+                    let border = if toast.error {
+                        theme::DANGER
+                    } else {
+                        theme::ACCENT
+                    };
+                    egui::Frame::NONE
+                        .fill(theme::PANEL)
+                        .stroke(egui::Stroke::new(1.0, border))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_max_width(340.0);
+                            let color = if toast.error {
+                                theme::DANGER
+                            } else {
+                                theme::TEXT
+                            };
+                            ui.label(egui::RichText::new(toast.text.clone()).color(color));
+                        });
+                    ui.add_space(6.0);
+                }
+            });
+    }
+}
+
+/// Paints a colored initials avatar of `size` pixels.
+fn avatar_circle(ui: &mut egui::Ui, size: f32, id: &str, name: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    painter.circle_filled(center, size * 0.5, helpers::avatar_color(id));
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        helpers::initials(name),
+        egui::FontId::proportional(size * 0.42),
+        egui::Color32::WHITE,
+    );
+}

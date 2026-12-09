@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+.idea/
+.vscode/
+*.log
+/dist
+*.apk
+*.aab
+local.properties

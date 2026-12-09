@@ -1,0 +1,17 @@
+[package]
+name = "rustcord-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Rustcord desktop binary: eframe wiring and window setup (ARCHITECTURE.md 7)"
+
+[lints]
+workspace = true
+
+[dependencies]
+eframe = "0.38"
+rustcord-ui = { path = "../ui" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

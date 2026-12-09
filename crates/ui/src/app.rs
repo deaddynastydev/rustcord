@@ -1,0 +1,667 @@
+//! The application screens and the client↔UI bridge (ARCHITECTURE.md §7):
+//! setup, invite sharing, and the Discord-like chat.
+//!
+//! [`ChatApp`] owns a private tokio runtime, the [`Client`] handle, and a
+//! `std` channel that a bridge task feeds with [`ClientEvent`]s drained every
+//! frame — the UI thread never awaits the network for longer than one
+//! blocking call. Rendering lives in the private [`screens`] module.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
+use std::time::{Duration, Instant};
+
+use rustcord_client::{Client, ClientConfig, ClientEvent};
+use rustcord_crypto::random_network_secret;
+use rustcord_media::Screenshot;
+use rustcord_proto::{
+    BlobId, BlobMeta, ChannelId, Invite, MemberInfo, Message, NodeId, PresenceStatus,
+    base32_decode, base32_encode,
+};
+
+use crate::config::{self, AppConfig};
+use crate::helpers;
+use crate::theme;
+
+mod gif;
+mod screens;
+
+/// Attachment size cap, mirroring the client's 25 MiB blob limit.
+const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+/// Minimum delay between two typing broadcasts, in milliseconds.
+const TYPING_INTERVAL_MS: i64 = 3_000;
+/// How long a toast stays on screen.
+const TOAST_TTL: Duration = Duration::from_secs(6);
+/// How often the UI wakes up to drain client events while idle.
+const REPAINT_AFTER: Duration = Duration::from_millis(120);
+/// How many history messages are loaded when a channel is opened.
+const HISTORY_LIMIT: usize = 200;
+/// Grace period for a clean client shutdown when the window closes.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Which screen is currently visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    /// No secret yet: create a network or join by invite.
+    Setup,
+    /// A network was just created: show the invite URI.
+    Invite,
+    /// The main chat.
+    Chat,
+}
+
+/// An attachment queued in the composer, not yet uploaded.
+#[derive(Clone)]
+struct PendingAttachment {
+    name: String,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
+/// A transient notification shown in the bottom-right corner.
+struct Toast {
+    error: bool,
+    text: String,
+    born: Instant,
+}
+
+impl Toast {
+    fn info(text: impl Into<String>) -> Self {
+        Self {
+            error: false,
+            text: text.into(),
+            born: Instant::now(),
+        }
+    }
+
+    fn error(text: impl Into<String>) -> Self {
+        Self {
+            error: true,
+            text: text.into(),
+            born: Instant::now(),
+        }
+    }
+}
+
+/// The egui application: state, client bridge, and screen flow.
+pub struct ChatApp {
+    /// Private single-threaded-user runtime driving the client's async API.
+    runtime: Option<tokio::runtime::Runtime>,
+    /// The live client handle, if a network was started.
+    client: Option<Client>,
+    /// The bridge task forwarding tokio events into the `std` channel.
+    bridge: Option<tokio::task::JoinHandle<()>>,
+    /// Sender half kept so the `std` channel never closes.
+    events_tx: std_mpsc::Sender<ClientEvent>,
+    /// Events drained every frame.
+    rx: std_mpsc::Receiver<ClientEvent>,
+
+    screen: Screen,
+    cfg: AppConfig,
+    data_dir: PathBuf,
+
+    channels: Vec<rustcord_proto::ChannelInfo>,
+    messages: Vec<Message>,
+    members: Vec<MemberInfo>,
+    blob_meta: HashMap<BlobId, BlobMeta>,
+    textures: HashMap<BlobId, egui::TextureHandle>,
+    /// Blobs whose file is not (yet) on disk; retried on `AttachmentReady`.
+    texture_missing: HashSet<BlobId>,
+    /// Blobs that are not decodable images; shown as file chips.
+    texture_failed: HashSet<BlobId>,
+
+    display_name: String,
+    invite_input: String,
+
+    selected_channel: Option<ChannelId>,
+    invite_uri: Option<String>,
+    own_node: Option<NodeId>,
+    draft: String,
+    composer_focus: bool,
+    pending: Vec<PendingAttachment>,
+    last_typing_ms: i64,
+
+    show_members: bool,
+    show_settings: bool,
+    settings_name: String,
+    settings_tenor: String,
+    /// `Some(draft)` while the inline new-channel field is open.
+    new_channel: Option<String>,
+
+    toasts: Vec<Toast>,
+
+    gif_open: bool,
+    gif_query: String,
+    gif_busy: bool,
+    gif_error: Option<String>,
+    gif_items: Vec<gif::GifItem>,
+    gif_rx: Option<std_mpsc::Receiver<Result<Vec<gif::GifItemData>, String>>>,
+    gif_download_rx: Option<std_mpsc::Receiver<Result<Vec<u8>, String>>>,
+}
+
+impl ChatApp {
+    /// Builds the app: applies the theme, loads the config, and — when a
+    /// network secret is already stored — starts the client immediately so a
+    /// restart reuses identity and history.
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply(&cc.egui_ctx, true);
+        let data_dir = config::app_data_dir();
+        let cfg = AppConfig::load(&data_dir);
+        let display_name = if cfg.display_name.trim().is_empty() {
+            config::default_display_name()
+        } else {
+            cfg.display_name.clone()
+        };
+        let (events_tx, rx) = std_mpsc::channel::<ClientEvent>();
+        let mut app = Self {
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .ok(),
+            client: None,
+            bridge: None,
+            events_tx,
+            rx,
+            screen: Screen::Setup,
+            cfg,
+            data_dir,
+            channels: Vec::new(),
+            messages: Vec::new(),
+            members: Vec::new(),
+            blob_meta: HashMap::new(),
+            textures: HashMap::new(),
+            texture_missing: HashSet::new(),
+            texture_failed: HashSet::new(),
+            display_name,
+            invite_input: String::new(),
+            selected_channel: None,
+            invite_uri: None,
+            own_node: None,
+            draft: String::new(),
+            composer_focus: false,
+            pending: Vec::new(),
+            last_typing_ms: 0,
+            show_members: true,
+            show_settings: false,
+            settings_name: String::new(),
+            settings_tenor: String::new(),
+            new_channel: None,
+            toasts: Vec::new(),
+            gif_open: false,
+            gif_query: String::new(),
+            gif_busy: false,
+            gif_error: None,
+            gif_items: Vec::new(),
+            gif_rx: None,
+            gif_download_rx: None,
+        };
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        if let Some(secret_b32) = app.cfg.secret_b32.clone() {
+            match decode_secret(&secret_b32) {
+                Some(secret) => app.start_client(Some(secret), Vec::new(), Screen::Chat),
+                None => {
+                    app.toast_error("Сохранённый секрет сети повреждён — создайте сеть заново");
+                }
+            }
+        }
+        app
+    }
+
+    /// Starts the client on the private runtime and spawns the bridge task
+    /// that forwards [`ClientEvent`]s into the `std` channel.
+    fn start_client(
+        &mut self,
+        secret: Option<[u8; 32]>,
+        bootstrap: Vec<SocketAddr>,
+        landing: Screen,
+    ) {
+        let Some(runtime) = self.runtime.as_ref() else {
+            self.toast_error("Не удалось запустить внутреннюю сетевую среду");
+            return;
+        };
+        let cfg = ClientConfig {
+            data_dir: self.data_dir.clone(),
+            display_name: self.display_name.trim().to_string(),
+            secret,
+            bootstrap,
+            tenor_key: self.cfg.tenor_key.clone(),
+            bind: None,
+        };
+        let (tokio_tx, mut tokio_rx) = tokio::sync::mpsc::channel::<ClientEvent>(256);
+        let client = match runtime.block_on(Client::start(cfg, tokio_tx)) {
+            Ok(client) => client,
+            Err(err) => {
+                self.toast_error(format!("Не удалось подключиться к сети: {err}"));
+                return;
+            }
+        };
+        self.own_node = Some(client.identity().node_id());
+        self.invite_uri = Some(client.invite());
+        let bridge_tx = self.events_tx.clone();
+        let bridge = runtime.spawn(async move {
+            while let Some(event) = tokio_rx.recv().await {
+                if bridge_tx.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        if let Some(old) = self.bridge.take() {
+            old.abort();
+        }
+        self.bridge = Some(bridge);
+        self.client = Some(client);
+        self.screen = landing;
+        self.members = Vec::new();
+        self.refresh_members();
+        self.refresh_channels_and_select();
+        self.toast_info("Сеть запущена");
+    }
+
+    /// Creates a fresh network: a random secret, persisted base32-encoded.
+    fn create_network(&mut self) {
+        self.normalize_display_name();
+        let secret = random_network_secret();
+        self.cfg.secret_b32 = Some(base32_encode(&secret));
+        if let Err(err) = self.cfg.save(&self.data_dir) {
+            self.toast_error(format!("Конфигурация не сохранена: {err}"));
+            return;
+        }
+        self.start_client(Some(secret), Vec::new(), Screen::Invite);
+    }
+
+    /// Joins an existing network via a pasted `rustcord://` invite.
+    fn join_by_invite(&mut self) {
+        let Some(uri) = helpers::extract_invite(&self.invite_input) else {
+            self.toast_error("Вставьте ссылку-инвайт вида rustcord://…");
+            return;
+        };
+        let invite = match Invite::parse(&uri) {
+            Ok(invite) => invite,
+            Err(err) => {
+                self.toast_error(format!("Инвайт не распознан: {err}"));
+                return;
+            }
+        };
+        self.normalize_display_name();
+        let Some(endpoint) = resolve_host(&invite.host, invite.port) else {
+            self.toast_error(format!(
+                "Не удалось определить адрес {}:{}",
+                invite.host, invite.port
+            ));
+            return;
+        };
+        self.cfg.secret_b32 = Some(base32_encode(&invite.network_secret));
+        if let Err(err) = self.cfg.save(&self.data_dir) {
+            self.toast_error(format!("Конфигурация не сохранена: {err}"));
+            return;
+        }
+        self.start_client(Some(invite.network_secret), vec![endpoint], Screen::Chat);
+    }
+
+    /// Trims the display name, falling back to a machine-derived default.
+    fn normalize_display_name(&mut self) {
+        self.display_name = self.display_name.trim().to_string();
+        if self.display_name.is_empty() {
+            self.display_name = config::default_display_name();
+        }
+    }
+
+    /// Blocking bridge onto the private runtime; `None` when it never built.
+    fn block_on<F: Future>(&self, future: F) -> Option<F::Output> {
+        self.runtime
+            .as_ref()
+            .map(|runtime| runtime.block_on(future))
+    }
+
+    /// Like [`Self::block_on`], but flattens the future's `Result` into a
+    /// toast-ready string error (also covers a missing runtime).
+    fn run_ok<F, T, E>(&self, future: F) -> Result<T, String>
+    where
+        F: Future<Output = Result<T, E>>,
+        E: std::fmt::Display,
+    {
+        match self.block_on(future) {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(err)) => Err(err.to_string()),
+            None => Err("внутренняя сетевая среда недоступна".to_string()),
+        }
+    }
+
+    fn toast_info(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast::info(text));
+    }
+
+    fn toast_error(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast::error(text));
+    }
+
+    /// Drains client events queued by the bridge task since the last frame.
+    fn pump_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            self.handle_event(event);
+        }
+    }
+
+    fn handle_event(&mut self, event: ClientEvent) {
+        match event {
+            ClientEvent::Ready { invite, .. } => {
+                self.invite_uri = Some(invite);
+                self.refresh_members();
+                self.refresh_channels_and_select();
+            }
+            ClientEvent::PeerUp { .. } | ClientEvent::PeerDown { .. } => self.refresh_members(),
+            ClientEvent::Message { message, channel }
+            | ClientEvent::MessageUpdated { message, channel } => {
+                if self.selected_channel == Some(channel) {
+                    self.upsert_message(message);
+                }
+            }
+            ClientEvent::MessageDeleted { id, channel } => {
+                if self.selected_channel == Some(channel) {
+                    self.messages.retain(|message| message.id != id);
+                }
+            }
+            ClientEvent::Typing { .. } => {}
+            ClientEvent::AttachmentReady { meta, .. } => {
+                let id = meta.id;
+                self.blob_meta.insert(id, meta);
+                self.texture_missing.remove(&id);
+            }
+            ClientEvent::Error { context, message } => {
+                self.toast_error(format!("{context}: {message}"));
+            }
+        }
+    }
+
+    /// Reloads the member list from the overlay's peer snapshot.
+    fn refresh_members(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(peers) = self.block_on(client.peers()) else {
+            return;
+        };
+        let now = helpers::now_ms();
+        let mut members: Vec<MemberInfo> = peers
+            .into_iter()
+            .map(|peer| MemberInfo {
+                node: peer.node,
+                name: if peer.display_name.trim().is_empty() {
+                    "Участник".to_string()
+                } else {
+                    peer.display_name
+                },
+                virtual_ip: peer.vip,
+                status: PresenceStatus::Online,
+                last_seen_unix_ms: now - peer.last_seen_ms,
+            })
+            .collect();
+        if let Some(node) = self.own_node
+            && !members.iter().any(|member| member.node == node)
+        {
+            members.push(MemberInfo {
+                node,
+                name: self.display_name.clone(),
+                virtual_ip: client.vip(),
+                status: PresenceStatus::Online,
+                last_seen_unix_ms: now,
+            });
+        }
+        members.sort_by_key(|member| member.name.to_lowercase());
+        self.members = members;
+    }
+
+    fn refresh_channels(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.channels = self.block_on(client.channels()).unwrap_or_default();
+    }
+
+    /// Reloads channels and selects `general` (or the first channel).
+    fn refresh_channels_and_select(&mut self) {
+        self.refresh_channels();
+        if self.selected_channel.is_none() {
+            let picked = self
+                .channels
+                .iter()
+                .find(|channel| channel.name == "general")
+                .or_else(|| self.channels.first())
+                .map(|channel| channel.id);
+            if let Some(id) = picked {
+                self.select_channel(id);
+            }
+        }
+    }
+
+    /// Selects a channel and loads its recent history.
+    fn select_channel(&mut self, id: ChannelId) {
+        self.selected_channel = Some(id);
+        self.messages.clear();
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        match self.run_ok(client.history(id, None, HISTORY_LIMIT)) {
+            Ok(list) => self.messages = list,
+            Err(err) => self.toast_error(format!("История недоступна: {err}")),
+        }
+    }
+
+    /// Inserts or replaces a message by id, keeping chronological order.
+    fn upsert_message(&mut self, message: Message) {
+        if let Some(existing) = self.messages.iter_mut().find(|m| m.id == message.id) {
+            *existing = message;
+        } else {
+            self.messages.push(message);
+            self.messages.sort_by_key(|message| message.ts_unix_ms);
+        }
+    }
+
+    /// The display name of a node: self, a known member, or a short id.
+    fn display_name_for(&self, node: NodeId) -> String {
+        if self.own_node == Some(node) {
+            return self.display_name.clone();
+        }
+        self.members
+            .iter()
+            .find(|member| member.node == node)
+            .map_or_else(|| short_node(node), |member| member.name.clone())
+    }
+
+    /// Sends the draft plus every queued attachment.
+    fn send_draft(&mut self) {
+        let Some(channel) = self.selected_channel else {
+            return;
+        };
+        let body = std::mem::take(&mut self.draft);
+        let pending = std::mem::take(&mut self.pending);
+        if body.trim().is_empty() && pending.is_empty() {
+            self.draft = body;
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.toast_error("Сеть ещё не запущена");
+            self.draft = body;
+            self.pending = pending;
+            return;
+        };
+        let mut blob_ids = Vec::new();
+        for attachment in pending {
+            match self.run_ok(client.attach_bytes(
+                attachment.name,
+                attachment.mime,
+                attachment.bytes,
+            )) {
+                Ok(meta) => {
+                    self.blob_meta.insert(meta.id, meta.clone());
+                    blob_ids.push(meta.id);
+                }
+                Err(err) => self.toast_error(format!("Вложение не отправлено: {err}")),
+            }
+        }
+        if body.trim().is_empty() && blob_ids.is_empty() {
+            return;
+        }
+        let backup = body.clone();
+        match self.run_ok(client.send_message(channel, body, blob_ids)) {
+            Ok(message) => self.upsert_message(message),
+            Err(err) => {
+                self.draft = backup;
+                self.toast_error(format!("Сообщение не отправлено: {err}"));
+            }
+        }
+    }
+
+    /// Broadcasts a typing indicator, throttled to once per few seconds.
+    fn note_typing(&mut self) {
+        let now = helpers::now_ms();
+        if now - self.last_typing_ms < TYPING_INTERVAL_MS {
+            return;
+        }
+        let Some(channel) = self.selected_channel else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.last_typing_ms = now;
+        let _ = self.block_on(client.send_typing(channel));
+    }
+
+    /// Queues an attachment, rejecting anything over the blob size cap.
+    fn push_attachment(
+        &mut self,
+        name: impl Into<String>,
+        mime: impl Into<String>,
+        bytes: Vec<u8>,
+    ) {
+        let name = name.into();
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            self.toast_error(format!("Файл «{name}» больше 25 МиБ и не будет отправлен"));
+            return;
+        }
+        self.pending.push(PendingAttachment {
+            name,
+            mime: mime.into(),
+            bytes,
+        });
+    }
+
+    /// Opens a file dialog and queues every picked file.
+    fn attach_files(&mut self) {
+        let Some(paths) = rfd::FileDialog::new().pick_files() else {
+            return;
+        };
+        for path in paths {
+            let Some(name) = path.file_name().map(|os| os.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.toast_error(format!("Не удалось прочитать {name}: {err}"));
+                    continue;
+                }
+            };
+            let mime = helpers::mime_for_name(&name).to_string();
+            self.push_attachment(name, mime, bytes);
+        }
+    }
+
+    /// Captures the primary monitor and queues the PNG.
+    fn attach_screenshot(&mut self) {
+        let monitors = match Screenshot::monitors() {
+            Ok(monitors) => monitors,
+            Err(err) => {
+                self.toast_error(format!("Снимок экрана недоступен: {err}"));
+                return;
+            }
+        };
+        let Some(monitor) = monitors.into_iter().next() else {
+            self.toast_error("Не найдено ни одного монитора");
+            return;
+        };
+        match Screenshot::capture_monitor(monitor.id) {
+            Ok(image) => {
+                let name = format!("screenshot-{}.png", helpers::now_ms());
+                self.push_attachment(name, image.mime, image.bytes);
+            }
+            Err(err) => self.toast_error(format!("Снимок экрана не удался: {err}")),
+        }
+    }
+
+    /// Loads (and caches) a texture for a blob file, or records why not.
+    fn texture_for(
+        &mut self,
+        ctx: &egui::Context,
+        blob: BlobId,
+        path: Option<PathBuf>,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(handle) = self.textures.get(&blob) {
+            return Some(handle.clone());
+        }
+        let path = path?;
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.texture_missing.insert(blob);
+            return None;
+        };
+        let Ok(decoded) = image::load_from_memory(&bytes) else {
+            self.texture_failed.insert(blob);
+            return None;
+        };
+        let rgba = decoded.to_rgba8();
+        let size = [
+            usize::try_from(rgba.width()).unwrap_or_default(),
+            usize::try_from(rgba.height()).unwrap_or_default(),
+        ];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let handle = ctx.load_texture(
+            format!("rustcord-blob-{blob}"),
+            color,
+            egui::TextureOptions::default(),
+        );
+        self.textures.insert(blob, handle.clone());
+        Some(handle)
+    }
+}
+
+/// Decodes a stored base32 secret back into 32 bytes.
+fn decode_secret(secret_b32: &str) -> Option<[u8; 32]> {
+    let bytes = base32_decode(secret_b32).ok()?;
+    bytes.try_into().ok()
+}
+
+/// Resolves an invite host (IP literal or hostname) into a socket address.
+fn resolve_host(host: &str, port: u16) -> Option<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, port));
+    }
+    use std::net::ToSocketAddrs as _;
+    (host, port)
+        .to_socket_addrs()
+        .ok()?
+        .find(SocketAddr::is_ipv4)
+}
+
+/// Short label for an unknown node: the first hex characters of its id.
+fn short_node(node: NodeId) -> String {
+    let text = node.to_string();
+    format!("{}…", text.chars().take(8).collect::<String>())
+}
+
+impl Drop for ChatApp {
+    fn drop(&mut self) {
+        if let Some(bridge) = self.bridge.take() {
+            bridge.abort();
+        }
+        let Some(client) = self.client.take() else {
+            return;
+        };
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        let _ = runtime.block_on(tokio::time::timeout(SHUTDOWN_TIMEOUT, client.shutdown()));
+    }
+}
