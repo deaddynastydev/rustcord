@@ -21,7 +21,7 @@ use rustcord_proto::{
     base32_decode, base32_encode,
 };
 
-use crate::config::{self, AppConfig};
+use crate::config::{self, AppConfig, NetworkProfile};
 use crate::helpers;
 use crate::theme;
 
@@ -101,6 +101,15 @@ pub struct ChatApp {
     screen: Screen,
     cfg: AppConfig,
     data_dir: PathBuf,
+    theme: crate::theme::ThemeConfig,
+    networks: Vec<NetworkProfile>,
+    active_network: Option<String>,
+    show_network_dialog: bool,
+    network_name_input: String,
+    network_invite_input: String,
+    network_rename_id: Option<String>,
+    network_rename_input: String,
+    network_delete_id: Option<String>,
 
     channels: Vec<rustcord_proto::ChannelInfo>,
     messages: Vec<Message>,
@@ -143,6 +152,7 @@ pub struct ChatApp {
     settings_tenor: String,
     settings_light: bool,
     settings_scale: u32,
+    settings_theme: crate::theme::ThemeConfig,
     /// `Some(draft)` while the inline new-channel field is open.
     new_channel: Option<String>,
 
@@ -165,7 +175,7 @@ impl ChatApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let data_dir = config::app_data_dir();
         let mut cfg = AppConfig::load(&data_dir);
-        theme::apply(&cc.egui_ctx, !cfg.light_theme);
+        theme::apply_theme(&cc.egui_ctx, &cfg.theme);
         cc.egui_ctx.set_zoom_factor(
             f32::from(u16::try_from(cfg.ui_scale_percent.clamp(80, 140)).unwrap_or(100)) / 100.0,
         );
@@ -178,6 +188,9 @@ impl ChatApp {
             cfg.display_name.clone_from(&display_name);
             let _ = cfg.save(&data_dir);
         }
+        let theme_cfg = cfg.theme.clone();
+        let networks = cfg.networks.clone();
+        let active_network = cfg.active_network.clone();
         let (events_tx, rx) = std_mpsc::channel::<ClientEvent>();
         let mut app = Self {
             runtime: tokio::runtime::Builder::new_multi_thread()
@@ -189,6 +202,15 @@ impl ChatApp {
             events_tx,
             rx,
             screen: Screen::Setup,
+            theme: theme_cfg,
+            networks,
+            active_network,
+            show_network_dialog: false,
+            network_name_input: String::new(),
+            network_invite_input: String::new(),
+            network_rename_id: None,
+            network_rename_input: String::new(),
+            network_delete_id: None,
             cfg,
             data_dir,
             channels: Vec::new(),
@@ -227,6 +249,7 @@ impl ChatApp {
             settings_tenor: String::new(),
             settings_light: false,
             settings_scale: 100,
+            settings_theme: theme::ThemeConfig::default(),
             new_channel: None,
             toasts: Vec::new(),
             gif_open: false,
@@ -239,9 +262,17 @@ impl ChatApp {
             gif_download_rx: None,
         };
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        if let Some(secret_b32) = app.cfg.secret_b32.clone() {
-            match decode_secret(&secret_b32) {
-                Some(secret) => app.start_client(Some(secret), Vec::new(), Screen::Chat),
+        if let Some(profile) = app.cfg.active().cloned() {
+            match decode_secret(&profile.secret_b32) {
+                Some(secret) => {
+                    let bootstrap = parse_bootstrap(&profile.bootstrap);
+                    app.start_client(
+                        Some(secret),
+                        bootstrap,
+                        Screen::Chat,
+                        Some(profile.id.as_str()),
+                    );
+                }
                 None => {
                     app.toast_error("Сохранённый секрет сети повреждён — создайте сеть заново");
                 }
@@ -257,13 +288,24 @@ impl ChatApp {
         secret: Option<[u8; 32]>,
         bootstrap: Vec<SocketAddr>,
         landing: Screen,
+        network_id: Option<&str>,
     ) {
+        self.shutdown_client();
+        if let Some(id) = network_id {
+            self.active_network = Some(id.to_owned());
+            self.cfg.active_network = Some(id.to_owned());
+            let _ = self.cfg.save(&self.data_dir);
+        }
+        let data_dir = network_id.map_or_else(
+            || self.data_dir.clone(),
+            |id| AppConfig::network_dir(&self.data_dir, id),
+        );
         let Some(runtime) = self.runtime.as_ref() else {
             self.toast_error("Не удалось запустить внутреннюю сетевую среду");
             return;
         };
         let cfg = ClientConfig {
-            data_dir: self.data_dir.clone(),
+            data_dir,
             display_name: self.display_name.trim().to_string(),
             secret,
             bootstrap,
@@ -310,19 +352,39 @@ impl ChatApp {
 
     /// Creates a fresh network: a random secret, persisted base32-encoded.
     fn create_network(&mut self) {
+        self.create_network_named("");
+    }
+
+    /// Creates a named network profile and connects to it.
+    fn create_network_named(&mut self, name: &str) {
         self.normalize_display_name();
         let secret = random_network_secret();
-        self.cfg.secret_b32 = Some(base32_encode(&secret));
+        let profile = self
+            .cfg
+            .add_network(name, base32_encode(&secret), Vec::new());
         if let Err(err) = self.cfg.save(&self.data_dir) {
             self.toast_error(format!("Конфигурация не сохранена: {err}"));
             return;
         }
-        self.start_client(Some(secret), Vec::new(), Screen::Invite);
+        self.networks = self.cfg.networks.clone();
+        self.active_network = Some(profile.id.clone());
+        self.start_client(
+            Some(secret),
+            Vec::new(),
+            Screen::Invite,
+            Some(profile.id.as_str()),
+        );
     }
 
     /// Joins an existing network via a pasted `rustcord://` invite.
     fn join_by_invite(&mut self) {
-        let Some(uri) = helpers::extract_invite(&self.invite_input) else {
+        let input = self.invite_input.clone();
+        self.join_invite(&input);
+    }
+
+    /// Joins a network from an invite string, creating a profile.
+    fn join_invite(&mut self, input: &str) {
+        let Some(uri) = helpers::extract_invite(input) else {
             self.toast_error("Вставьте ссылку-инвайт вида rustcord://…");
             return;
         };
@@ -341,12 +403,133 @@ impl ChatApp {
             ));
             return;
         };
-        self.cfg.secret_b32 = Some(base32_encode(&invite.network_secret));
+        let bootstrap = vec![format!("{}:{}", invite.host, invite.port)];
+        let profile = self
+            .cfg
+            .add_network("", base32_encode(&invite.network_secret), bootstrap);
         if let Err(err) = self.cfg.save(&self.data_dir) {
             self.toast_error(format!("Конфигурация не сохранена: {err}"));
             return;
         }
-        self.start_client(Some(invite.network_secret), vec![endpoint], Screen::Chat);
+        self.networks = self.cfg.networks.clone();
+        self.active_network = Some(profile.id.clone());
+        self.start_client(
+            Some(invite.network_secret),
+            vec![endpoint],
+            Screen::Chat,
+            Some(profile.id.as_str()),
+        );
+    }
+
+    /// Stops the active client and its bridge.
+    fn shutdown_client(&mut self) {
+        if let Some(client) = self.client.take()
+            && let Some(runtime) = self.runtime.as_ref()
+        {
+            let _ = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), client.shutdown()).await
+            });
+        }
+        if let Some(bridge) = self.bridge.take() {
+            bridge.abort();
+        }
+    }
+
+    /// Clears per-network UI state when switching networks.
+    fn reset_chat_state(&mut self) {
+        self.channels.clear();
+        self.messages.clear();
+        self.members.clear();
+        self.blob_meta.clear();
+        self.textures.clear();
+        self.texture_missing.clear();
+        self.texture_failed.clear();
+        self.selected_channel = None;
+        self.invite_uri = None;
+        self.own_node = None;
+        self.voice_room = None;
+        self.active_call = None;
+        self.incoming_call = None;
+        self.screen_sharing = false;
+        self.screen_texture = None;
+        self.screen_viewer = false;
+        self.diagnostics = None;
+    }
+
+    /// Connects to another configured network.
+    fn switch_network(&mut self, id: &str) {
+        if self.active_network.as_deref() == Some(id) && self.client.is_some() {
+            return;
+        }
+        let Some(profile) = self
+            .cfg
+            .networks
+            .iter()
+            .find(|network| network.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(secret) = decode_secret(&profile.secret_b32) else {
+            self.toast_error("Секрет сети повреждён");
+            return;
+        };
+        self.shutdown_client();
+        self.reset_chat_state();
+        self.cfg.active_network = Some(id.to_owned());
+        let _ = self.cfg.save(&self.data_dir);
+        let bootstrap = parse_bootstrap(&profile.bootstrap);
+        self.start_client(
+            Some(secret),
+            bootstrap,
+            Screen::Chat,
+            Some(profile.id.as_str()),
+        );
+    }
+
+    /// Removes a network profile and its local data directory.
+    fn delete_network(&mut self, id: &str) {
+        let was_active = self.active_network.as_deref() == Some(id);
+        if was_active {
+            self.shutdown_client();
+            self.reset_chat_state();
+        }
+        if let Some(profile) = self.cfg.remove_network(id) {
+            let _ = self.cfg.save(&self.data_dir);
+            let dir = AppConfig::network_dir(&self.data_dir, &profile.id);
+            let _ = std::fs::remove_dir_all(dir);
+            self.networks = self.cfg.networks.clone();
+            self.active_network = self.cfg.active_network.clone();
+        }
+        if was_active {
+            if let Some(next) = self.cfg.active().cloned() {
+                if let Some(secret) = decode_secret(&next.secret_b32) {
+                    let bootstrap = parse_bootstrap(&next.bootstrap);
+                    self.start_client(
+                        Some(secret),
+                        bootstrap,
+                        Screen::Chat,
+                        Some(next.id.as_str()),
+                    );
+                }
+            } else {
+                self.screen = Screen::Setup;
+            }
+        }
+    }
+
+    /// Renames a network in place.
+    fn rename_network(&mut self, id: &str, name: &str) {
+        if let Some(profile) = self
+            .cfg
+            .networks
+            .iter_mut()
+            .find(|network| network.id == id)
+        {
+            name.trim().clone_into(&mut profile.name);
+        }
+        let _ = self.cfg.save(&self.data_dir);
+        self.networks = self.cfg.networks.clone();
     }
 
     /// Trims the display name, falling back to a machine-derived default.
@@ -697,6 +880,14 @@ impl ChatApp {
 }
 
 /// Decodes a stored base32 secret back into 32 bytes.
+/// Parses `host:port` bootstrap strings from a network profile.
+fn parse_bootstrap(endpoints: &[String]) -> Vec<SocketAddr> {
+    endpoints
+        .iter()
+        .filter_map(|endpoint| endpoint.parse().ok())
+        .collect()
+}
+
 fn decode_secret(secret_b32: &str) -> Option<[u8; 32]> {
     let bytes = base32_decode(secret_b32).ok()?;
     bytes.try_into().ok()

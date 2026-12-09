@@ -10,7 +10,7 @@ use rustcord_media::Clipboard;
 use rustcord_proto::{BlobId, BlobKind, ChannelId, ChannelKind, Message, NodeId, PresenceStatus};
 
 use super::{ChatApp, REPAINT_AFTER, Screen, TOAST_TTL};
-use crate::{helpers, theme};
+use crate::{helpers, icons, theme};
 
 impl eframe::App for ChatApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -38,6 +38,7 @@ impl eframe::App for ChatApp {
         self.gif_modal(ui.ctx());
         self.call_widgets(ui.ctx());
         self.diagnostics_window(ui.ctx());
+        self.network_dialogs(ui.ctx());
         ui.ctx().request_repaint_after(if self.screen_viewer {
             std::time::Duration::from_millis(16)
         } else {
@@ -70,14 +71,14 @@ impl ChatApp {
     /// Welcome screen: pick a display name, create a network or join one.
     fn setup_screen(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::BG))
+            .frame(egui::Frame::NONE.fill(self.theme.bg()))
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(64.0);
-                    ui.heading("Rustcord");
+                    ui.heading("Cup-string-Cup");
                     ui.label(
                         egui::RichText::new("Приватный чат поверх шифрованной p2p-сети")
-                            .color(theme::MUTED),
+                            .color(self.theme.muted()),
                     );
                     ui.add_space(28.0);
                     ui.allocate_ui(egui::vec2(400.0, 320.0), |ui| {
@@ -100,7 +101,7 @@ impl ChatApp {
                         ui.label(
                             egui::RichText::new("— или войдите по приглашению —")
                                 .small()
-                                .color(theme::MUTED),
+                                .color(self.theme.muted()),
                         );
                         ui.add_space(10.0);
                         ui.add_sized(
@@ -122,19 +123,19 @@ impl ChatApp {
     /// Shown right after creating a network: the shareable invite URI.
     fn invite_screen(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::BG))
+            .frame(egui::Frame::NONE.fill(self.theme.bg()))
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(72.0);
                     ui.heading("Сеть создана");
                     ui.label(
                         egui::RichText::new("Передайте эту ссылку тем, кто должен подключиться:")
-                            .color(theme::MUTED),
+                            .color(self.theme.muted()),
                     );
                     ui.add_space(16.0);
                     let invite = self.invite_uri.clone().unwrap_or_default();
                     egui::Frame::NONE
-                        .fill(theme::INPUT)
+                        .fill(self.theme.input())
                         .corner_radius(8)
                         .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
@@ -176,39 +177,97 @@ impl ChatApp {
                 .show(ui, |ui| self.members_panel(ui));
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::BG))
+            .frame(egui::Frame::NONE.fill(self.theme.bg()))
             .show(ui, |ui| self.chat_center(ui));
     }
 
     /// The 72 px guild rail: a guild circle and the settings gear.
     fn rail_panel(&mut self, ui: &mut egui::Ui) {
         egui::Frame::NONE
-            .fill(theme::RAIL)
+            .fill(self.theme.rail())
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                    ui.add_space(4.0);
+                    let networks = self.networks.clone();
+                    let active = self.active_network.clone();
+                    for network in &networks {
+                        let selected = active.as_deref() == Some(network.id.as_str());
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+                        let color = if selected {
+                            self.theme.accent()
+                        } else {
+                            egui::Color32::from_rgb(
+                                u8::try_from((network.color >> 16) & 0xff).unwrap_or(0x58),
+                                u8::try_from((network.color >> 8) & 0xff).unwrap_or(0x65),
+                                u8::try_from(network.color & 0xff).unwrap_or(0xf2),
+                            )
+                        };
+                        let painter = ui.painter();
+                        let center = rect.center();
+                        painter.circle_filled(center, 22.0, color);
+                        let initials: String = network
+                            .name
+                            .chars()
+                            .filter(|ch| ch.is_alphanumeric())
+                            .take(2)
+                            .collect::<String>()
+                            .to_uppercase();
+                        painter.text(
+                            center,
+                            egui::Align2::CENTER_CENTER,
+                            if initials.is_empty() {
+                                "#".to_owned()
+                            } else {
+                                initials
+                            },
+                            egui::FontId::proportional(16.0),
+                            egui::Color32::WHITE,
+                        );
+                        let response = response.on_hover_text(network.name.clone());
+                        if response.clicked() && !selected {
+                            self.switch_network(&network.id);
+                        }
+                        response.context_menu(|ui| {
+                            if ui.button("Переименовать").clicked() {
+                                self.network_rename_id = Some(network.id.clone());
+                                self.network_rename_input.clone_from(&network.name);
+                            }
+                            if ui.button("Удалить сеть").clicked() {
+                                self.network_delete_id = Some(network.id.clone());
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                    if ui
+                        .add(egui::Button::image(icons::icon(
+                            "plus",
+                            18.0,
+                            self.theme.text(),
+                        )))
+                        .on_hover_text("Добавить сеть")
+                        .clicked()
+                    {
+                        self.show_network_dialog = true;
+                    }
+                });
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    if ui.button("⚙").clicked() {
+                    if ui
+                        .add(egui::Button::image(icons::icon(
+                            "settings",
+                            18.0,
+                            self.theme.text(),
+                        )))
+                        .on_hover_text("Настройки")
+                        .clicked()
+                    {
                         self.settings_name.clone_from(&self.cfg.display_name);
                         self.settings_tenor = self.cfg.tenor_key.clone().unwrap_or_default();
                         self.settings_light = self.cfg.light_theme;
                         self.settings_scale = self.cfg.ui_scale_percent;
+                        self.settings_theme = self.cfg.theme.clone();
                         self.show_settings = true;
-                    }
-                    ui.add_space(10.0);
-                    let (rect, response) =
-                        ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
-                    let painter = ui.painter();
-                    let center = rect.center();
-                    painter.circle_filled(center, 22.0, theme::ACCENT);
-                    painter.text(
-                        center,
-                        egui::Align2::CENTER_CENTER,
-                        "R",
-                        egui::FontId::proportional(20.0),
-                        egui::Color32::WHITE,
-                    );
-                    if response.clicked() {
-                        self.toast_info("Пока поддерживается только одна сеть");
                     }
                 });
             });
@@ -220,7 +279,7 @@ impl ChatApp {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.strong("Rustcord");
+                ui.strong("Cup-string-Cup");
             });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -229,7 +288,7 @@ impl ChatApp {
                     egui::RichText::new("ТЕКСТОВЫЕ КАНАЛЫ")
                         .small()
                         .strong()
-                        .color(theme::MUTED),
+                        .color(self.theme.muted()),
                 );
             });
             ui.add_space(4.0);
@@ -271,7 +330,7 @@ impl ChatApp {
                             egui::RichText::new("ГОЛОСОВЫЕ КАНАЛЫ")
                                 .small()
                                 .strong()
-                                .color(theme::MUTED),
+                                .color(self.theme.muted()),
                         );
                     });
                     ui.add_space(4.0);
@@ -309,7 +368,7 @@ impl ChatApp {
                                             ui.label(
                                                 egui::RichText::new(self.display_name_for(peer))
                                                     .small()
-                                                    .color(theme::MUTED),
+                                                    .color(self.theme.muted()),
                                             );
                                         });
                                     }
@@ -322,7 +381,7 @@ impl ChatApp {
                                                     room.codec, room.kbps
                                                 ))
                                                 .small()
-                                                .color(theme::MUTED),
+                                                .color(self.theme.muted()),
                                             );
                                         });
                                     }
@@ -420,7 +479,7 @@ impl ChatApp {
                 ui.label(
                     egui::RichText::new(format!("{online} в сети"))
                         .small()
-                        .color(theme::MUTED),
+                        .color(self.theme.muted()),
                 );
             });
         });
@@ -437,7 +496,7 @@ impl ChatApp {
                     egui::RichText::new("УЧАСТНИКИ")
                         .small()
                         .strong()
-                        .color(theme::MUTED),
+                        .color(self.theme.muted()),
                 );
             });
             ui.add_space(4.0);
@@ -453,15 +512,29 @@ impl ChatApp {
                         ui.horizontal(|ui| {
                             ui.add_space(10.0);
                             avatar_circle(ui, 28.0, &key, &name);
-                            let dot = if online { theme::ONLINE } else { theme::MUTED };
+                            let dot = if online {
+                                theme::ONLINE
+                            } else {
+                                self.theme.muted()
+                            };
                             ui.label(egui::RichText::new("●").color(dot).small());
                             let text = if online {
                                 egui::RichText::new(name)
                             } else {
-                                egui::RichText::new(name).color(theme::MUTED)
+                                egui::RichText::new(name).color(self.theme.muted())
                             };
                             ui.label(text);
-                            if ui.small_button("📞").on_hover_text("Позвонить").clicked()
+                            if ui
+                                .add(
+                                    egui::Button::image(icons::icon(
+                                        "phone",
+                                        14.0,
+                                        self.theme.muted(),
+                                    ))
+                                    .small(),
+                                )
+                                .on_hover_text("Позвонить")
+                                .clicked()
                             {
                                 self.start_call(member.node);
                             }
@@ -507,7 +580,11 @@ impl ChatApp {
                     self.toggle_vpn();
                 }
                 if ui
-                    .button("🖥")
+                    .add(egui::Button::image(icons::icon(
+                        "monitor",
+                        16.0,
+                        self.theme.text(),
+                    )))
                     .on_hover_text("Демонстрация экрана")
                     .clicked()
                 {
@@ -549,7 +626,7 @@ impl ChatApp {
         let author_name = self.display_name_for(message.author);
         egui::Frame::NONE
             .fill(if own {
-                theme::OWN_ROW
+                self.theme.own_row()
             } else {
                 egui::Color32::TRANSPARENT
             })
@@ -575,7 +652,7 @@ impl ChatApp {
                                 ui.label(
                                     egui::RichText::new(helpers::format_hhmm(message.ts_unix_ms))
                                         .small()
-                                        .color(theme::MUTED),
+                                        .color(self.theme.muted()),
                                 );
                             });
                             self.message_body(ui, message);
@@ -633,7 +710,7 @@ impl ChatApp {
                         helpers::format_size(meta.size)
                     ))
                     .small()
-                    .color(theme::MUTED),
+                    .color(self.theme.muted()),
                 );
             }
             return;
@@ -649,7 +726,7 @@ impl ChatApp {
                         helpers::format_size(meta.size)
                     ))
                     .small()
-                    .color(theme::MUTED),
+                    .color(self.theme.muted()),
                 );
             }
         } else if self.texture_failed.contains(&blob) {
@@ -658,7 +735,7 @@ impl ChatApp {
             ui.label(
                 egui::RichText::new("Вложение загружается…")
                     .small()
-                    .color(theme::MUTED),
+                    .color(self.theme.muted()),
             );
             self.texture_missing.insert(blob);
         }
@@ -671,11 +748,27 @@ impl ChatApp {
         ui.separator();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("+").clicked() {
+            if ui
+                .add(egui::Button::image(icons::icon(
+                    "plus",
+                    16.0,
+                    self.theme.text(),
+                )))
+                .on_hover_text("Прикрепить файл")
+                .clicked()
+            {
                 self.attach_files();
             }
             self.gif_button(ui);
-            if ui.button("📷").clicked() {
+            if ui
+                .add(egui::Button::image(icons::icon(
+                    "camera",
+                    16.0,
+                    self.theme.text(),
+                )))
+                .on_hover_text("Скриншот")
+                .clicked()
+            {
                 self.attach_screenshot();
             }
             self.handle_paste(ui);
@@ -699,7 +792,16 @@ impl ChatApp {
             if response.changed() {
                 self.note_typing();
             }
-            if ui.button("➤").clicked() || send_shortcut {
+            if ui
+                .add(egui::Button::image(icons::icon(
+                    "send",
+                    16.0,
+                    self.theme.text(),
+                )))
+                .on_hover_text("Отправить")
+                .clicked()
+                || send_shortcut
+            {
                 self.send_draft();
             }
         });
@@ -714,7 +816,7 @@ impl ChatApp {
         let pending = self.pending.clone();
         for (index, attachment) in pending.into_iter().enumerate() {
             egui::Frame::NONE
-                .fill(theme::INPUT)
+                .fill(self.theme.input())
                 .corner_radius(6)
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
@@ -839,7 +941,7 @@ impl ChatApp {
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 8.0])
                 .show(ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(theme::PANEL)
+                        .fill(self.theme.panel())
                         .corner_radius(8)
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
@@ -851,14 +953,18 @@ impl ChatApp {
                                         room.codec, room.kbps
                                     ))
                                     .small()
-                                    .color(theme::MUTED),
+                                    .color(self.theme.muted()),
                                 );
-                                let mute = if self.voice_muted {
-                                    "🔇 Вкл. микрофон"
-                                } else {
-                                    "🔊 Выкл. микрофон"
-                                };
-                                if ui.button(mute).clicked() {
+                                let mic = if self.voice_muted { "mic-off" } else { "mic" };
+                                if ui
+                                    .add(egui::Button::image(icons::icon(
+                                        mic,
+                                        16.0,
+                                        self.theme.text(),
+                                    )))
+                                    .on_hover_text("Микрофон")
+                                    .clicked()
+                                {
                                     self.toggle_voice_mute();
                                 }
                                 if ui.button("Выйти").clicked() {
@@ -890,18 +996,23 @@ impl ChatApp {
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 8.0])
                 .show(ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(theme::PANEL)
+                        .fill(self.theme.panel())
                         .corner_radius(8)
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(format!("📞 {name}"));
-                                let mute = if self.call_muted {
-                                    "🔇 Вкл. микрофон"
-                                } else {
-                                    "🔊 Выкл. микрофон"
-                                };
-                                if ui.button(mute).clicked() {
+                                ui.add(icons::icon("phone", 16.0, self.theme.text()));
+                                ui.label(name);
+                                let mic = if self.call_muted { "mic-off" } else { "mic" };
+                                if ui
+                                    .add(egui::Button::image(icons::icon(
+                                        mic,
+                                        16.0,
+                                        self.theme.text(),
+                                    )))
+                                    .on_hover_text("Микрофон")
+                                    .clicked()
+                                {
                                     self.toggle_call_mute();
                                 }
                                 if ui.button("Завершить").clicked() {
@@ -1053,7 +1164,7 @@ impl ChatApp {
                     ui.monospace(format!("Пиров: {}", diagnostics.peers.len()));
                     if diagnostics.peers.is_empty() {
                         ui.colored_label(
-                            theme::DANGER,
+                            self.theme.danger(),
                             "Пиров нет: разрешите rustcord-app.exe в брандмауэре Windows, \
                              проверьте, что оба устройства в одной сети, и нажмите «Переподключиться».",
                         );
@@ -1084,7 +1195,7 @@ impl ChatApp {
                     ui.label("Нет данных — нажмите «Обновить»");
                 }
                 if let Some(err) = self.last_error.clone() {
-                    ui.colored_label(theme::DANGER, err);
+                    ui.colored_label(self.theme.danger(), err);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1105,12 +1216,94 @@ impl ChatApp {
                     ui.label(
                         egui::RichText::new("Инвайт")
                             .small()
-                            .color(theme::MUTED),
+                            .color(self.theme.muted()),
                     );
                     ui.monospace(invite);
                 }
             });
         self.show_diagnostics = open;
+    }
+
+    /// Network management dialogs: create/join, rename, delete.
+    fn network_dialogs(&mut self, ctx: &egui::Context) {
+        if self.show_network_dialog {
+            let mut open = true;
+            egui::Window::new("Сеть")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.label("Название (необязательно)");
+                    ui.text_edit_singleline(&mut self.network_name_input);
+                    if ui.button("Создать сеть").clicked() {
+                        let name = self.network_name_input.clone();
+                        self.create_network_named(&name);
+                        self.network_name_input.clear();
+                        self.show_network_dialog = false;
+                    }
+                    ui.separator();
+                    ui.label("Инвайт-ссылка");
+                    ui.text_edit_singleline(&mut self.network_invite_input);
+                    if ui.button("Войти по инвайту").clicked() {
+                        let invite = self.network_invite_input.clone();
+                        self.join_invite(&invite);
+                        self.network_invite_input.clear();
+                        self.show_network_dialog = false;
+                    }
+                });
+            self.show_network_dialog = open;
+        }
+
+        if let Some(id) = self.network_rename_id.clone() {
+            let mut open = true;
+            egui::Window::new("Переименовать сеть")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut self.network_rename_input);
+                    ui.horizontal(|ui| {
+                        if ui.button("Сохранить").clicked() {
+                            let name = self.network_rename_input.clone();
+                            self.rename_network(&id, &name);
+                            self.network_rename_id = None;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.network_rename_id = None;
+                        }
+                    });
+                });
+            if !open {
+                self.network_rename_id = None;
+            }
+        }
+
+        if let Some(id) = self.network_delete_id.clone() {
+            let mut open = true;
+            let name = self
+                .networks
+                .iter()
+                .find(|network| network.id == id)
+                .map(|network| network.name.clone())
+                .unwrap_or_default();
+            egui::Window::new("Удалить сеть?")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(format!("Удалить «{name}» и её локальные данные?"));
+                    ui.horizontal(|ui| {
+                        if ui.button("Удалить").clicked() {
+                            self.delete_network(&id);
+                            self.network_delete_id = None;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.network_delete_id = None;
+                        }
+                    });
+                });
+            if !open {
+                self.network_delete_id = None;
+            }
+        }
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -1131,19 +1324,50 @@ impl ChatApp {
                     egui::TextEdit::singleline(&mut self.settings_tenor),
                 );
                 ui.add_space(6.0);
-                ui.checkbox(&mut self.settings_light, "Светлая тема");
+                ui.label("Тема");
+                ui.horizontal(|ui| {
+                    for (preset, label) in [
+                        ("dark", "Тёмная"),
+                        ("light", "Светлая"),
+                        ("midnight", "Полночь"),
+                        ("cup", "Кружка"),
+                    ] {
+                        if ui
+                            .selectable_label(self.settings_theme.preset == preset, label)
+                            .clicked()
+                        {
+                            self.settings_theme.set_preset(preset);
+                        }
+                    }
+                });
+                ui.collapsing("Настроить каждый блок", |ui| {
+                    color_row(ui, "Фон чата", &mut self.settings_theme.bg);
+                    color_row(ui, "Рейл сетей", &mut self.settings_theme.rail);
+                    color_row(ui, "Панели", &mut self.settings_theme.panel);
+                    color_row(ui, "Шапка чата", &mut self.settings_theme.header);
+                    color_row(ui, "Композер", &mut self.settings_theme.composer);
+                    color_row(ui, "Участники", &mut self.settings_theme.members);
+                    color_row(ui, "Поля ввода", &mut self.settings_theme.input);
+                    color_row(ui, "Сообщения", &mut self.settings_theme.bubble);
+                    color_row(ui, "Свои сообщения", &mut self.settings_theme.own_row);
+                    color_row(ui, "Текст", &mut self.settings_theme.text);
+                    color_row(ui, "Вторичный текст", &mut self.settings_theme.muted);
+                    color_row(ui, "Акцент", &mut self.settings_theme.accent);
+                    color_row(ui, "Ошибки", &mut self.settings_theme.danger);
+                    color_row(ui, "Наведение", &mut self.settings_theme.hover);
+                });
                 ui.horizontal(|ui| {
                     ui.label("Масштаб интерфейса");
                     ui.add(egui::Slider::new(&mut self.settings_scale, 80..=140).suffix("%"));
                 });
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Каталог данных").color(theme::MUTED));
+                ui.label(egui::RichText::new("Каталог данных").color(self.theme.muted()));
                 ui.monospace(self.data_dir.display().to_string());
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Пригласительная ссылка").color(theme::MUTED));
+                ui.label(egui::RichText::new("Пригласительная ссылка").color(self.theme.muted()));
                 let invite = self.invite_uri.clone().unwrap_or_default();
                 if invite.is_empty() {
-                    ui.label(egui::RichText::new("— (сеть не запущена)").color(theme::MUTED));
+                    ui.label(egui::RichText::new("— (сеть не запущена)").color(self.theme.muted()));
                 } else {
                     ui.monospace(invite.clone());
                 }
@@ -1182,12 +1406,14 @@ impl ChatApp {
         }
         let key = self.settings_tenor.trim().to_string();
         self.cfg.tenor_key = if key.is_empty() { None } else { Some(key) };
-        self.cfg.light_theme = self.settings_light;
+        self.cfg.theme = self.settings_theme.clone();
+        self.cfg.light_theme = self.settings_theme.is_light();
+        self.theme = self.settings_theme.clone();
         self.cfg.ui_scale_percent = self.settings_scale.clamp(80, 140);
         match self.cfg.save(&self.data_dir) {
             Ok(()) => {
                 self.display_name = self.cfg.display_name.clone();
-                theme::apply(ctx, !self.cfg.light_theme);
+                theme::apply_theme(ctx, &self.cfg.theme);
                 ctx.set_zoom_factor(
                     f32::from(u16::try_from(self.cfg.ui_scale_percent).unwrap_or(100)) / 100.0,
                 );
@@ -1215,21 +1441,21 @@ impl ChatApp {
             .show(ctx, |ui| {
                 for toast in &self.toasts {
                     let border = if toast.error {
-                        theme::DANGER
+                        self.theme.danger()
                     } else {
-                        theme::ACCENT
+                        self.theme.accent()
                     };
                     egui::Frame::NONE
-                        .fill(theme::PANEL)
+                        .fill(self.theme.panel())
                         .stroke(egui::Stroke::new(1.0, border))
                         .corner_radius(8)
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
                             ui.set_max_width(340.0);
                             let color = if toast.error {
-                                theme::DANGER
+                                self.theme.danger()
                             } else {
-                                theme::TEXT
+                                self.theme.text()
                             };
                             ui.label(egui::RichText::new(toast.text.clone()).color(color));
                         });
@@ -1252,4 +1478,14 @@ fn avatar_circle(ui: &mut egui::Ui, size: f32, id: &str, name: &str) {
         egui::FontId::proportional(size * 0.42),
         egui::Color32::WHITE,
     );
+}
+
+fn color_row(ui: &mut egui::Ui, label: &str, value: &mut [u8; 3]) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let mut color = egui::Color32::from_rgb(value[0], value[1], value[2]);
+        if ui.color_edit_button_srgba(&mut color).changed() {
+            *value = [color.r(), color.g(), color.b()];
+        }
+    });
 }

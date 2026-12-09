@@ -1,4 +1,4 @@
-//! Rustcord desktop entry point (ARCHITECTURE.md §7): logging, window
+//! Rustcord desktop entry point (ARCHITECTURE.md В§7): logging, window
 //! options, and the eframe run loop.
 
 use eframe::egui;
@@ -22,7 +22,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Rustcord",
+        "Cup-string-Cup",
         options,
         Box::new(|cc| Ok(Box::new(rustcord_ui::ChatApp::new(cc)))),
     )

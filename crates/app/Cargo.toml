@@ -5,7 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Rustcord desktop binary: eframe wiring and window setup (ARCHITECTURE.md 7)"
+description = "Cup-string-Cup desktop binary: eframe wiring and window setup"
+autobins = false
+
+[[bin]]
+name = "cup-string-cup"
+path = "src/main.rs"
 
 [lints]
 workspace = true

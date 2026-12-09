@@ -11,7 +11,6 @@ use rustcord_media::http::http_get;
 
 use super::ChatApp;
 use crate::helpers;
-use crate::theme;
 
 /// A search result with its decoded preview texture.
 pub(crate) struct GifItem {
@@ -109,7 +108,7 @@ impl ChatApp {
                         egui::RichText::new(
                             "Нужен бесплатный ключ Tenor (developers.google.com/tenor) — вставьте его сюда:",
                         )
-                        .color(theme::MUTED),
+                        .color(self.theme.muted()),
                     );
                     ui.horizontal(|ui| {
                         ui.add(
@@ -157,7 +156,7 @@ impl ChatApp {
                 });
 
                 if let Some(err) = self.gif_error.clone() {
-                    ui.colored_label(theme::DANGER, err);
+                    ui.colored_label(self.theme.danger(), err);
                 }
                 ui.separator();
 
@@ -166,7 +165,7 @@ impl ChatApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.gif_items.is_empty() && !self.gif_busy {
-                            ui.label(egui::RichText::new("Ничего не найдено").color(theme::MUTED));
+                            ui.label(egui::RichText::new("Ничего не найдено").color(self.theme.muted()));
                         }
                         let mut clicked = None;
                         ui.horizontal_wrapped(|ui| {
@@ -199,7 +198,7 @@ impl ChatApp {
                 ui.label(
                     egui::RichText::new("Powered by Tenor")
                         .small()
-                        .color(theme::MUTED),
+                        .color(self.theme.muted()),
                 );
             });
         self.gif_open = open;
