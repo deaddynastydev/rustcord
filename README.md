@@ -24,8 +24,9 @@ Discord-подобный мессенджер на Rust с собственно�
 | Кастомизация по каждому блоку, 4 пресета, иконки Feather (MIT) | готово |
 | Демонстрация экрана 720p (MJPEG, до 60 к/с) | готово (beta) |
 | Кастомизация: светлая/тёмная тема, масштаб интерфейса | готово |
-| `rustcord-webrtc` — str0m: host ICE, DTLS/SRTP, PCMU, SDP offer/answer | готово (ядро) |
-| WebRTC-интеграция в звонки и видео | следующий шаг |
+| `rustcord-webrtc` — str0m: host ICE, DTLS/SRTP, PCMU, SDP offer/answer | готово |
+| WebRTC-звонки 1:1 (ICE/DTLS/SRTP) с fallback на оверлей | готово |
+| WebRTC mesh для голосовых комнат, видео/экран как трек | следующий шаг |
 
 ## Почему так
 

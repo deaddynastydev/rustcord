@@ -21,6 +21,7 @@ use rustcord_store::Store;
 use rustcord_voice::AudioEngine;
 use rustcord_voice::codec::{VoiceCodec, VoiceDecoder, VoiceEncoder, codec_for_network};
 use rustcord_vpn as vpn;
+use rustcord_webrtc::{WebRtcEvent, WebRtcSession};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -175,13 +176,15 @@ pub struct CallSnapshot {
 }
 
 /// Signaling messages carried inside `Frame::CallSignal`.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum CallSignal {
     Ring,
     Accept,
     Decline,
     Hangup,
     Busy,
+    WebRtcOffer(String),
+    WebRtcAnswer(String),
 }
 
 /// The single active call.
@@ -190,9 +193,19 @@ pub(crate) struct ActiveCall {
     session: [u8; 16],
     status: CallStatus,
     muted: bool,
-    audio: Option<AudioEngine>,
+    audio: Option<Arc<AudioEngine>>,
     task: Option<JoinHandle<()>>,
     decoder: VoiceDecoder,
+    /// Capture sink to the WebRTC session once connected.
+    slot: Arc<Mutex<Option<tokio::sync::mpsc::Sender<Vec<i16>>>>>,
+    /// True while WebRTC audio is flowing; overlay audio is suppressed.
+    webrtc_active: Arc<AtomicBool>,
+    webrtc: Option<WebRtcHandle>,
+    pending_webrtc: Option<WebRtcSession>,
+}
+
+struct WebRtcHandle {
+    tasks: Vec<JoinHandle<()>>,
 }
 
 fn call_snapshot(call: &ActiveCall) -> CallSnapshot {
@@ -203,6 +216,7 @@ fn call_snapshot(call: &ActiveCall) -> CallSnapshot {
     }
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn call_payload(signal: CallSignal) -> Vec<u8> {
     postcard::to_allocvec(&signal).unwrap_or_default()
 }
@@ -218,6 +232,15 @@ fn stop_call(call: ActiveCall) {
     if let Some(task) = call.task {
         task.abort();
     }
+    if let Some(webrtc) = call.webrtc {
+        for task in webrtc.tasks {
+            task.abort();
+        }
+    }
+    if let Ok(mut slot) = call.slot.lock() {
+        *slot = None;
+    }
+    call.webrtc_active.store(false, Ordering::Relaxed);
     drop(call.audio);
 }
 
@@ -514,6 +537,10 @@ impl Client {
             audio: None,
             task: None,
             decoder: VoiceDecoder::default(),
+            slot: Arc::new(Mutex::new(None)),
+            webrtc_active: Arc::new(AtomicBool::new(false)),
+            webrtc: None,
+            pending_webrtc: None,
         });
         let _ = self
             .inner
@@ -553,9 +580,10 @@ impl Client {
         if call.status != CallStatus::Incoming && call.status != CallStatus::Ringing {
             return Ok(());
         }
-        let (engine, task) = self.spawn_audio(call.peer, call.session, call.muted)?;
+        let (engine, task, slot) = self.spawn_audio(call.peer, call.session, call.muted)?;
         call.audio = Some(engine);
         call.task = Some(task);
+        call.slot = slot;
         call.status = CallStatus::Active;
         let peer = call.peer;
         let session = call.session;
@@ -638,6 +666,16 @@ impl Client {
     /// Snapshot of the current call for the UI.
     pub async fn call_snapshot(&self) -> Option<CallSnapshot> {
         self.inner.call.lock().await.as_ref().map(call_snapshot)
+    }
+
+    /// Whether the active call is using the WebRTC transport (ICE/SRTP).
+    pub async fn webrtc_active(&self) -> bool {
+        self.inner
+            .call
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|call| call.webrtc_active.load(Ordering::Relaxed))
     }
 
     /// Mutes or unmutes the microphone; returns the new state.
@@ -923,7 +961,7 @@ impl Client {
         peer: NodeId,
         session: [u8; 16],
         muted: bool,
-    ) -> Result<(AudioEngine, JoinHandle<()>), ClientError> {
+    ) -> Result<(Arc<AudioEngine>, JoinHandle<()>, AudioSlot), ClientError> {
         start_audio(self.inner.as_ref(), peer, session, muted)
     }
 
@@ -1351,17 +1389,65 @@ async fn emit(inner: &Inner, event: ClientEvent) {
 
 /// The event pump: translates overlay events into client events and applies
 /// remote frames to the store. Exits on shutdown or when the overlay closes.
+type AudioSlot = Arc<Mutex<Option<tokio::sync::mpsc::Sender<Vec<i16>>>>>;
+
+fn launch_webrtc(
+    session: WebRtcSession,
+    engine: Arc<AudioEngine>,
+    slot: AudioSlot,
+    active: Arc<AtomicBool>,
+) -> WebRtcHandle {
+    let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<WebRtcEvent>(64);
+    let session_task = tokio::spawn(session.run(audio_rx, event_tx));
+    let forward = tokio::spawn(async move {
+        while let Some(event) = event_rx.recv().await {
+            match event {
+                WebRtcEvent::Connected => {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(audio_tx.clone());
+                    }
+                    active.store(true, Ordering::Relaxed);
+                    tracing::info!("WebRTC audio connected");
+                }
+                WebRtcEvent::Audio(pcm) => engine.mix(&pcm),
+                WebRtcEvent::Disconnected => {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = None;
+                    }
+                    active.store(false, Ordering::Relaxed);
+                    tracing::info!("WebRTC audio disconnected; overlay fallback");
+                }
+            }
+        }
+    });
+    WebRtcHandle {
+        tasks: vec![session_task, forward],
+    }
+}
+
+fn webrtc_bind() -> SocketAddr {
+    let ip = local_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    SocketAddr::new(ip, 0)
+}
+
 fn start_audio(
     inner: &Inner,
     peer: NodeId,
     session: [u8; 16],
     muted: bool,
-) -> Result<(AudioEngine, JoinHandle<()>), ClientError> {
+) -> Result<(Arc<AudioEngine>, JoinHandle<()>, AudioSlot), ClientError> {
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let slot: AudioSlot = Arc::new(Mutex::new(None));
+    let callback_slot = Arc::clone(&slot);
     let mut encoder = VoiceEncoder::new(VoiceCodec::Pcm256);
     let engine = AudioEngine::start(move |pcm| {
-        let payload = encoder.encode(&pcm);
-        let _ = frame_tx.send(payload);
+        if let Some(tx) = callback_slot.lock().ok().and_then(|slot| slot.clone()) {
+            let _ = tx.try_send(pcm);
+        } else {
+            let payload = encoder.encode(&pcm);
+            let _ = frame_tx.send(payload);
+        }
     })
     .map_err(|err| ClientError::Audio(err.to_string()))?;
     engine.set_muted(muted);
@@ -1386,10 +1472,10 @@ fn start_audio(
             seq = seq.wrapping_add(1);
         }
     });
-    Ok((engine, task))
+    Ok((Arc::new(engine), task, slot))
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::large_futures)]
 async fn handle_call_signal(
     inner: &Inner,
     from: NodeId,
@@ -1424,6 +1510,10 @@ async fn handle_call_signal(
                 audio: None,
                 task: None,
                 decoder: VoiceDecoder::default(),
+                slot: Arc::new(Mutex::new(None)),
+                webrtc_active: Arc::new(AtomicBool::new(false)),
+                webrtc: None,
+                pending_webrtc: None,
             });
             drop(guard);
             let _ = inner
@@ -1438,17 +1528,75 @@ async fn handle_call_signal(
                 .is_some_and(|call| call.peer == from && call.status == CallStatus::Ringing);
             if start {
                 let muted = guard.as_ref().is_some_and(|call| call.muted);
-                let (engine, task) = start_audio(inner, from, session, muted)?;
+                let (engine, task, slot) = start_audio(inner, from, session, muted)?;
+                let webrtc_pair = match WebRtcSession::caller(webrtc_bind()).await {
+                    Ok((webrtc, offer)) => Some((webrtc, offer)),
+                    Err(err) => {
+                        tracing::debug!(%err, "WebRTC caller setup failed; overlay audio only");
+                        None
+                    }
+                };
                 if let Some(call) = guard.as_mut() {
                     call.audio = Some(engine);
                     call.task = Some(task);
+                    call.slot = slot;
                     call.status = CallStatus::Active;
+                    if let Some((webrtc, offer)) = webrtc_pair {
+                        call.pending_webrtc = Some(webrtc);
+                        let _ = inner
+                            .overlay
+                            .send(
+                                from,
+                                Frame::CallSignal {
+                                    session,
+                                    payload: call_payload(CallSignal::WebRtcOffer(offer)),
+                                },
+                            )
+                            .await;
+                    }
                 }
                 drop(guard);
                 let _ = inner
                     .events
                     .send(ClientEvent::CallActive { peer: from })
                     .await;
+            }
+        }
+        CallSignal::WebRtcOffer(offer) => {
+            let mut guard = inner.call.lock().await;
+            if let Some(call) = guard.as_mut()
+                && call.peer == from
+                && let Ok(mut webrtc) = WebRtcSession::callee(webrtc_bind()).await
+                && let Ok(answer) = webrtc.accept_offer(&offer)
+            {
+                let _ = inner
+                    .overlay
+                    .send(
+                        from,
+                        Frame::CallSignal {
+                            session,
+                            payload: call_payload(CallSignal::WebRtcAnswer(answer)),
+                        },
+                    )
+                    .await;
+                if let Some(engine) = call.audio.clone() {
+                    let slot = Arc::clone(&call.slot);
+                    let active = Arc::clone(&call.webrtc_active);
+                    call.webrtc = Some(launch_webrtc(webrtc, engine, slot, active));
+                }
+            }
+        }
+        CallSignal::WebRtcAnswer(answer) => {
+            let mut guard = inner.call.lock().await;
+            if let Some(call) = guard.as_mut()
+                && call.peer == from
+                && let Some(mut webrtc) = call.pending_webrtc.take()
+                && webrtc.accept_answer(&answer).is_ok()
+                && let Some(engine) = call.audio.clone()
+            {
+                let slot = Arc::clone(&call.slot);
+                let active = Arc::clone(&call.webrtc_active);
+                call.webrtc = Some(launch_webrtc(webrtc, engine, slot, active));
             }
         }
         CallSignal::Decline | CallSignal::Hangup | CallSignal::Busy => {
@@ -1468,6 +1616,7 @@ async fn handle_call_signal(
     Ok(())
 }
 
+#[allow(clippy::large_futures)]
 async fn pump_loop(
     inner: Arc<Inner>,
     mut overlay_rx: mpsc::Receiver<OverlayEvent>,
@@ -1495,6 +1644,7 @@ async fn pump_loop(
 }
 
 /// Handles one overlay event.
+#[allow(clippy::large_futures)]
 async fn handle_overlay_event(inner: &Inner, event: OverlayEvent) -> Result<(), ClientError> {
     match event {
         OverlayEvent::Started { .. }
@@ -1599,7 +1749,7 @@ async fn receive_message(
 }
 
 /// Applies one remote frame to the store and mirrors it as client events.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::large_futures)]
 async fn handle_frame(inner: &Inner, from: NodeId, frame: Frame) -> Result<(), ClientError> {
     match frame {
         Frame::SendMessage { channel, message } => {
@@ -1720,6 +1870,7 @@ async fn handle_frame(inner: &Inner, from: NodeId, frame: Frame) -> Result<(), C
                     && call.status == CallStatus::Active
                     && call.peer == from
                     && call.session == session
+                    && !call.webrtc_active.load(Ordering::Relaxed)
                 {
                     let samples = call.decoder.decode(&payload);
                     if let Some(audio) = &call.audio {

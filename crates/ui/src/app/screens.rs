@@ -24,6 +24,7 @@ impl eframe::App for ChatApp {
             if let Some(client) = self.client.clone() {
                 self.voice_room = self.block_on(client.voice_room()).flatten();
                 self.screen_sharing = self.block_on(client.screen_sharing()).unwrap_or(false);
+                self.call_webrtc = self.block_on(client.webrtc_active()).unwrap_or(false);
             }
         }
         match self.screen {
@@ -1003,6 +1004,13 @@ impl ChatApp {
                             ui.horizontal(|ui| {
                                 ui.add(icons::icon("phone", 16.0, self.theme.text()));
                                 ui.label(name);
+                                if self.call_webrtc {
+                                    ui.label(
+                                        egui::RichText::new("WebRTC")
+                                            .small()
+                                            .color(self.theme.accent()),
+                                    );
+                                }
                                 let mic = if self.call_muted { "mic-off" } else { "mic" };
                                 if ui
                                     .add(egui::Button::image(icons::icon(

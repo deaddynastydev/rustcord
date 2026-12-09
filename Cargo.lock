@@ -4970,6 +4970,7 @@ dependencies = [
  "rustcord-store",
  "rustcord-voice",
  "rustcord-vpn",
+ "rustcord-webrtc",
  "serde",
  "serde_json",
  "tempfile",

@@ -49,10 +49,7 @@ async fn webrtc_loopback_audio() {
 
     // ~1 s of 440 Hz PCM at 16 kHz, in 20 ms frames.
     for _ in 0..50 {
-        voice_out
-            .send(pcm_frame(440.0))
-            .await
-            .expect("send audio");
+        voice_out.send(pcm_frame(440.0)).await.expect("send audio");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
