@@ -106,6 +106,9 @@ impl State {
             // stored list otherwise untouched.
             channels.insert(0, general);
         }
+        // Older builds could persist a second "general" with a random id.
+        let mut seen_names = std::collections::HashSet::new();
+        channels.retain(|channel| seen_names.insert(channel.name.clone()));
         let state = Self {
             network_id,
             guild,
