@@ -35,7 +35,7 @@ const TYPING_INTERVAL_MS: i64 = 3_000;
 /// How long a toast stays on screen.
 const TOAST_TTL: Duration = Duration::from_secs(6);
 /// How often the UI wakes up to drain client events while idle.
-const REPAINT_AFTER: Duration = Duration::from_millis(120);
+const REPAINT_AFTER: Duration = Duration::from_millis(50);
 /// How many history messages are loaded when a channel is opened.
 const HISTORY_LIMIT: usize = 200;
 /// Grace period for a clean client shutdown when the window closes.
@@ -101,6 +101,7 @@ pub struct ChatApp {
     screen: Screen,
     cfg: AppConfig,
     data_dir: PathBuf,
+    ctx: egui::Context,
     theme: crate::theme::ThemeConfig,
     networks: Vec<NetworkProfile>,
     active_network: Option<String>,
@@ -202,6 +203,7 @@ impl ChatApp {
             events_tx,
             rx,
             screen: Screen::Setup,
+            ctx: cc.egui_ctx.clone(),
             theme: theme_cfg,
             networks,
             active_network,
@@ -331,11 +333,14 @@ impl ChatApp {
         self.own_node = Some(client.identity().node_id());
         self.invite_uri = Some(client.invite());
         let bridge_tx = self.events_tx.clone();
+        let repaint = self.ctx.clone();
         let bridge = runtime.spawn(async move {
             while let Some(event) = tokio_rx.recv().await {
                 if bridge_tx.send(event).is_err() {
                     break;
                 }
+                // Wake the UI immediately instead of waiting for the idle timer.
+                repaint.request_repaint();
             }
         });
         if let Some(old) = self.bridge.take() {

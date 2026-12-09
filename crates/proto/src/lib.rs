@@ -55,7 +55,7 @@ pub const MAX_FRAME: usize = 65536;
 pub const CHUNK_SIZE: usize = 65536;
 
 /// Keepalive interval in seconds (PROTOCOL.md §7).
-pub const KEEPALIVE_SECS: u64 = 10;
+pub const KEEPALIVE_SECS: u64 = 2;
 
 /// Idle session timeout in seconds (PROTOCOL.md §7).
 pub const SESSION_TIMEOUT_SECS: u64 = 45;

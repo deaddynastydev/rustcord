@@ -58,6 +58,9 @@ pub(crate) enum Command {
     Rediscover {
         reply: tokio::sync::oneshot::Sender<()>,
     },
+    PingAll {
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
     Shutdown {
         reply: tokio::sync::oneshot::Sender<()>,
     },
@@ -452,6 +455,14 @@ impl Core {
                     .checked_sub(discovery::DISCOVERY_INTERVAL)
                     .unwrap_or_else(Instant::now);
                 self.run_discovery().await;
+                let _ = reply.send(());
+            }
+            Command::PingAll { reply } => {
+                let now_ms = rustcord_proto::now_unix_ms();
+                for peer in self.peers.entries_mut() {
+                    peer.last_ping_unix_ms = i64::MIN / 2;
+                }
+                self.keepalive_and_timeouts(now_ms).await;
                 let _ = reply.send(());
             }
             Command::Shutdown { reply } => {

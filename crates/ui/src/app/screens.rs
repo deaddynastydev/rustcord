@@ -1204,6 +1204,15 @@ impl ChatApp {
                     {
                         self.diagnostics = self.block_on(client.diagnostics());
                     }
+                    if ui.button("Измерить RTT").clicked()
+                        && let Some(client) = self.client.clone()
+                    {
+                        self.diagnostics = self.block_on(async {
+                            client.refresh_rtt().await;
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            client.diagnostics().await
+                        });
+                    }
                     if ui.button("Переподключиться").clicked() {
                         if let Some(client) = self.client.clone() {
                             let _ = self.block_on(client.rediscover());

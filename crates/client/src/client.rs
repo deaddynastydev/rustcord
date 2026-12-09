@@ -1220,6 +1220,11 @@ impl Client {
         self.inner.overlay.rediscover().await;
     }
 
+    /// Sends keepalive pings now so per-peer RTT refreshes.
+    pub async fn refresh_rtt(&self) {
+        self.inner.overlay.ping_all().await;
+    }
+
     /// Collects connection diagnostics for the UI.
     #[must_use]
     pub async fn diagnostics(&self) -> Diagnostics {

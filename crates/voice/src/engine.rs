@@ -105,8 +105,8 @@ impl AudioEngine {
         let Ok(mut buffer) = self.playback.lock() else {
             return;
         };
-        // Keep at most one second to avoid unbounded latency.
-        let max = 32_000usize;
+        // Keep the jitter buffer at ~300 ms: anything more is audible delay.
+        let max = 4_800usize;
         let len = buffer.len();
         if len > max {
             buffer.drain(..len - max);

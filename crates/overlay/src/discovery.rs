@@ -9,7 +9,7 @@ use rustcord_proto::{Hello, HelloAck, MULTICAST_ADDR, OVERLAY_PORT, PROTO_VERSIO
 
 /// Discovery probe interval while fewer than 2 peers are up
 /// (`docs/OVERLAY-CLIENT.md` §1.4).
-pub(crate) const DISCOVERY_INTERVAL: Duration = Duration::from_secs(3);
+pub(crate) const DISCOVERY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Keep probing until this many peers are up (`docs/OVERLAY-CLIENT.md` §1.4).
 pub(crate) const DISCOVERY_PEER_TARGET: usize = 2;

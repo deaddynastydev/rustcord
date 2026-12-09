@@ -278,6 +278,14 @@ impl OverlayHandle {
         }
     }
 
+    /// Sends keepalive pings now so the RTT estimate refreshes immediately.
+    pub async fn ping_all(&self) {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if self.cmd.send(Command::PingAll { reply }).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+
     /// Stops all tasks, emits [`OverlayEvent::PeerDown`] with
     /// [`DownReason::Closed`] for every known peer, and closes the socket.
     pub async fn shutdown(&self) {
