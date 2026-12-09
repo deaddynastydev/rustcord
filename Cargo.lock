@@ -4729,6 +4729,7 @@ dependencies = [
  "image",
  "postcard",
  "rustcord-crypto",
+ "rustcord-media",
  "rustcord-overlay",
  "rustcord-proto",
  "rustcord-store",

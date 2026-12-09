@@ -1,6 +1,6 @@
-//! Voice for Rustcord calls: G.711 Вµ-law codec and a cpal microphone/speaker
-//! engine. The audio is carried inside the encrypted overlay, so call packets
-//! have the same confidentiality as chat messages.
+//! Voice for Rustcord: adaptive G.711/ADPCM/PCM codec ladder and a cpal
+//! microphone/speaker engine. Audio travels inside the encrypted overlay, so
+//! call packets have the same confidentiality as chat messages.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -10,7 +10,11 @@
     clippy::cast_sign_loss
 )]
 
+pub mod adpcm;
+pub mod codec;
 pub mod engine;
 pub mod ulaw;
 
+pub use adpcm::AdpcmState;
+pub use codec::{FRAME_SAMPLES, VoiceCodec, VoiceDecoder, VoiceEncoder, codec_for_network};
 pub use engine::{AudioEngine, Result, VoiceError};

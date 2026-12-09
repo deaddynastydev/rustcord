@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::ProtoError,
-    ids::{BlobId, ChannelId, MessageId},
+    ids::{BlobId, ChannelId, MessageId, NodeId},
     models::{BlobMeta, ChannelInfo, GuildInfo, MemberInfo, Message, PresenceStatus},
 };
 
@@ -126,12 +126,42 @@ pub enum Frame {
     },
     /// One 20 ms G.711 µ-law audio packet of an active call.
     CallAudio {
-        /// Call session id.
+        /// Call session id (room channel id for voice rooms).
         session: [u8; 16],
         /// Monotonic packet sequence number.
         seq: u32,
-        /// 160 µ-law bytes (8 kHz, 20 ms).
+        /// Codec id + encoded audio (adaptive ladder).
         payload: Vec<u8>,
+    },
+    /// A peer joined a voice room.
+    VoiceJoin {
+        /// Voice channel.
+        channel: ChannelId,
+    },
+    /// A peer left a voice room.
+    VoiceLeave {
+        /// Voice channel.
+        channel: ChannelId,
+    },
+    /// Current members of a voice room.
+    VoiceRoster {
+        /// Voice channel.
+        channel: ChannelId,
+        /// Nodes currently in the room.
+        peers: Vec<NodeId>,
+    },
+    /// One JPEG frame of a screen share.
+    ScreenFrame {
+        /// Sharing session id.
+        session: [u8; 16],
+        /// Monotonic frame sequence.
+        seq: u32,
+        /// Frame width.
+        width: u16,
+        /// Frame height.
+        height: u16,
+        /// JPEG bytes.
+        data: Vec<u8>,
     },
 }
 

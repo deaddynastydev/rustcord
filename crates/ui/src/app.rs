@@ -129,8 +129,17 @@ pub struct ChatApp {
     incoming_call: Option<NodeId>,
     active_call: Option<NodeId>,
     call_muted: bool,
+    voice_room: Option<rustcord_client::VoiceRoomSnapshot>,
+    voice_muted: bool,
+    new_channel_kind: rustcord_proto::ChannelKind,
+    screen_viewer: bool,
+    screen_sharing: bool,
+    screen_texture: Option<egui::TextureHandle>,
+    screen_last_seq: u32,
     settings_name: String,
     settings_tenor: String,
+    settings_light: bool,
+    settings_scale: u32,
     /// `Some(draft)` while the inline new-channel field is open.
     new_channel: Option<String>,
 
@@ -151,9 +160,12 @@ impl ChatApp {
     /// network secret is already stored — starts the client immediately so a
     /// restart reuses identity and history.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::apply(&cc.egui_ctx, true);
         let data_dir = config::app_data_dir();
         let mut cfg = AppConfig::load(&data_dir);
+        theme::apply(&cc.egui_ctx, !cfg.light_theme);
+        cc.egui_ctx.set_zoom_factor(
+            f32::from(u16::try_from(cfg.ui_scale_percent.clamp(80, 140)).unwrap_or(100)) / 100.0,
+        );
         let display_name = if cfg.display_name.trim().is_empty() {
             config::default_display_name()
         } else {
@@ -198,8 +210,17 @@ impl ChatApp {
             incoming_call: None,
             active_call: None,
             call_muted: false,
+            voice_room: None,
+            voice_muted: false,
+            new_channel_kind: rustcord_proto::ChannelKind::Text,
+            screen_viewer: false,
+            screen_sharing: false,
+            screen_texture: None,
+            screen_last_seq: 0,
             settings_name: String::new(),
             settings_tenor: String::new(),
+            settings_light: false,
+            settings_scale: 100,
             new_channel: None,
             toasts: Vec::new(),
             gif_open: false,

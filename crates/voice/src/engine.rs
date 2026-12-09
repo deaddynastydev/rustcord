@@ -1,8 +1,8 @@
 //! Microphone capture and speaker playback (cpal).
 //!
-//! Capture is resampled to 8 kHz mono and delivered as 160-byte Р’Вµ-law frames
-//! every 20 ms. Playback accepts 8 kHz PCM and upsamples it to the device rate
-//! with a nearest-neighbour accumulator, which is ample for narrowband voice.
+//! Capture is resampled to 16 kHz mono and delivered as 320-sample PCM frames
+//! every 20 ms; the client compresses them with the adaptive codec ladder.
+//! Playback mixes all incoming peers at 16 kHz and upsamples to the device rate.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use crate::codec::FRAME_SAMPLES;
 use crate::ulaw;
 
 /// Voice engine errors.
@@ -34,23 +35,25 @@ pub type Result<T, E = VoiceError> = std::result::Result<T, E>;
 pub struct AudioEngine {
     stop: std::sync::mpsc::Sender<()>,
     muted: Arc<AtomicBool>,
-    playback: Arc<Mutex<VecDeque<i16>>>,
+    playback: Arc<Mutex<VecDeque<i32>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AudioEngine {
     /// Opens the default microphone and speaker.
     ///
+    /// `on_frame` receives 20 ms (320 samples) of 16 kHz mono PCM.
+    ///
     /// # Errors
     /// Returns [`VoiceError::NoDevice`] when the OS has no default device.
     #[cfg(not(target_os = "android"))]
     pub fn start<F>(on_frame: F) -> Result<Self>
     where
-        F: FnMut(Vec<u8>) + Send + 'static,
+        F: FnMut(Vec<i16>) + Send + 'static,
     {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let muted = Arc::new(AtomicBool::new(false));
-        let playback = Arc::new(Mutex::new(VecDeque::<i16>::new()));
+        let playback = Arc::new(Mutex::new(VecDeque::<i32>::new()));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
 
         let thread_muted = Arc::clone(&muted);
@@ -92,21 +95,41 @@ impl AudioEngine {
     #[cfg(target_os = "android")]
     pub fn start<F>(_on_frame: F) -> Result<Self>
     where
-        F: FnMut(Vec<u8>) + Send + 'static,
+        F: FnMut(Vec<i16>) + Send + 'static,
     {
         Err(VoiceError::Unsupported)
     }
 
-    /// Queues received 8 kHz PCM samples for playback.
-    pub fn play(&self, samples: &[i16]) {
-        if let Ok(mut buffer) = self.playback.lock() {
-            // Keep at most one second to avoid unbounded latency.
-            let len = buffer.len();
-            if len > 8_000 {
-                buffer.drain(..len - 8_000);
-            }
-            buffer.extend(samples.iter().copied());
+    /// Mixes received 16 kHz PCM into the playback buffer.
+    pub fn mix(&self, samples: &[i16]) {
+        let Ok(mut buffer) = self.playback.lock() else {
+            return;
+        };
+        // Keep at most one second to avoid unbounded latency.
+        let max = 32_000usize;
+        let len = buffer.len();
+        if len > max {
+            buffer.drain(..len - max);
         }
+        for (index, sample) in samples.iter().enumerate() {
+            let value = i32::from(*sample);
+            if index < buffer.len() {
+                let current = buffer[index];
+                buffer[index] = (current + value).clamp(-32768, 32767);
+            } else {
+                buffer.push_back(value);
+            }
+        }
+    }
+
+    /// Queues samples for playback (same as [`Self::mix`]).
+    pub fn play(&self, samples: &[i16]) {
+        self.mix(samples);
+    }
+
+    /// Queues a µ-law payload for playback (legacy 8 kHz path).
+    pub fn play_ulaw(&self, payload: &[u8]) {
+        self.mix(&ulaw::decode(payload));
     }
 
     /// Whether the microphone is muted.
@@ -133,11 +156,11 @@ impl Drop for AudioEngine {
 #[cfg(not(target_os = "android"))]
 fn run_streams<F>(
     muted: &Arc<AtomicBool>,
-    playback: &Arc<Mutex<VecDeque<i16>>>,
+    playback: &Arc<Mutex<VecDeque<i32>>>,
     mut on_frame: F,
 ) -> Result<(cpal::Stream, cpal::Stream)>
 where
-    F: FnMut(Vec<u8>) + Send + 'static,
+    F: FnMut(Vec<i16>) + Send + 'static,
 {
     use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 
@@ -166,11 +189,11 @@ where
         if capture_muted.load(Ordering::Relaxed) {
             return;
         }
-        let mono = ulaw::resample(pcm, in_rate, 8_000);
+        let mono = ulaw::resample(pcm, in_rate, 16_000);
         pending.extend_from_slice(&mono);
-        while pending.len() >= 160 {
-            let frame: Vec<i16> = pending.drain(..160).collect();
-            on_frame(ulaw::encode(&frame));
+        while pending.len() >= FRAME_SAMPLES {
+            let frame: Vec<i16> = pending.drain(..FRAME_SAMPLES).collect();
+            on_frame(frame);
         }
     };
 
@@ -202,7 +225,7 @@ where
     let playback_buffer = Arc::clone(playback);
     let mut position = 0.0f64;
     let mut current = 0.0f32;
-    let step = 8_000.0 / f64::from(out_rate);
+    let step = 16_000.0 / f64::from(out_rate);
     let output_stream = output
         .build_output_stream(
             output_stream_cfg,
@@ -216,7 +239,7 @@ where
                         position -= 1.0;
                         current = buffer
                             .pop_front()
-                            .map_or(0.0, |sample| f32::from(sample) / f32::from(i16::MAX));
+                            .map_or(0.0, |sample| sample as f32 / 32768.0);
                     }
                     for sample in frame {
                         *sample = current;

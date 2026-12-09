@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use eframe::egui;
 use rustcord_media::Clipboard;
-use rustcord_proto::{BlobId, BlobKind, Message, NodeId, PresenceStatus};
+use rustcord_proto::{BlobId, BlobKind, ChannelId, ChannelKind, Message, NodeId, PresenceStatus};
 
 use super::{ChatApp, REPAINT_AFTER, Screen, TOAST_TTL};
 use crate::{helpers, theme};
@@ -17,9 +17,14 @@ impl eframe::App for ChatApp {
         self.handle_dropped_files(ui.ctx());
         self.pump_events();
         self.poll_gif(ui.ctx());
+        self.poll_screen(ui.ctx());
         if self.last_members_refresh.elapsed() >= std::time::Duration::from_secs(2) {
             self.last_members_refresh = Instant::now();
             self.refresh_members();
+            if let Some(client) = self.client.clone() {
+                self.voice_room = self.block_on(client.voice_room()).flatten();
+                self.screen_sharing = self.block_on(client.screen_sharing()).unwrap_or(false);
+            }
         }
         match self.screen {
             Screen::Setup => self.setup_screen(ui),
@@ -32,7 +37,11 @@ impl eframe::App for ChatApp {
         }
         self.gif_modal(ui.ctx());
         self.call_widgets(ui.ctx());
-        ui.ctx().request_repaint_after(REPAINT_AFTER);
+        ui.ctx().request_repaint_after(if self.screen_viewer {
+            std::time::Duration::from_millis(16)
+        } else {
+            REPAINT_AFTER
+        });
     }
 }
 
@@ -180,6 +189,8 @@ impl ChatApp {
                     if ui.button("⚙").clicked() {
                         self.settings_name.clone_from(&self.cfg.display_name);
                         self.settings_tenor = self.cfg.tenor_key.clone().unwrap_or_default();
+                        self.settings_light = self.cfg.light_theme;
+                        self.settings_scale = self.cfg.ui_scale_percent;
                         self.show_settings = true;
                     }
                     ui.add_space(10.0);
@@ -228,7 +239,12 @@ impl ChatApp {
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
-                            let channels = self.channels.clone();
+                            let channels: Vec<_> = self
+                                .channels
+                                .iter()
+                                .filter(|channel| channel.kind == ChannelKind::Text)
+                                .cloned()
+                                .collect();
                             for channel in &channels {
                                 let selected = self.selected_channel == Some(channel.id);
                                 let label = format!("# {}", channel.name);
@@ -236,13 +252,91 @@ impl ChatApp {
                                     self.select_channel(channel.id);
                                 }
                             }
-                            self.new_channel_field(ui);
+                            if self.new_channel_kind == ChannelKind::Text {
+                                self.new_channel_field(ui);
+                            }
                         });
                     });
                     ui.add_space(4.0);
                     if ui.button("+ Создать канал").clicked() {
+                        self.new_channel_kind = ChannelKind::Text;
                         self.new_channel = Some(String::new());
                     }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new("ГОЛОСОВЫЕ КАНАЛЫ")
+                                .small()
+                                .strong()
+                                .color(theme::MUTED),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            let voice: Vec<_> = self
+                                .channels
+                                .iter()
+                                .filter(|channel| channel.kind == ChannelKind::Voice)
+                                .cloned()
+                                .collect();
+                            for channel in &voice {
+                                let joined = self
+                                    .voice_room
+                                    .as_ref()
+                                    .is_some_and(|room| room.channel == channel.id);
+                                let label = format!("🔊 {}", channel.name);
+                                if ui.selectable_label(joined, label).clicked() {
+                                    if joined {
+                                        self.leave_voice();
+                                    } else {
+                                        self.join_voice(channel.id);
+                                    }
+                                }
+                                if joined {
+                                    let peers = self
+                                        .voice_room
+                                        .as_ref()
+                                        .map(|room| room.peers.clone())
+                                        .unwrap_or_default();
+                                    for peer in peers {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                egui::RichText::new(self.display_name_for(peer))
+                                                    .small()
+                                                    .color(theme::MUTED),
+                                            );
+                                        });
+                                    }
+                                    if let Some(room) = self.voice_room.as_ref() {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} · {} кбит/с",
+                                                    room.codec, room.kbps
+                                                ))
+                                                .small()
+                                                .color(theme::MUTED),
+                                            );
+                                        });
+                                    }
+                                }
+                            }
+                            if self.voice_room.is_none() && ui.button("+ Голосовой").clicked()
+                            {
+                                self.new_channel_kind = ChannelKind::Voice;
+                                self.new_channel = Some(String::new());
+                            }
+                            if self.new_channel_kind == ChannelKind::Voice {
+                                self.new_channel_field(ui);
+                            }
+                        });
+                    });
                 });
             ui.add_space(8.0);
             ui.separator();
@@ -288,12 +382,20 @@ impl ChatApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        match self.run_ok(client.create_channel(name)) {
-            Ok(info) => {
-                self.refresh_channels();
-                self.select_channel(info.id);
-            }
-            Err(err) => self.toast_error(format!("Канал не создан: {err}")),
+        match self.new_channel_kind {
+            ChannelKind::Text => match self.run_ok(client.create_channel(name)) {
+                Ok(info) => {
+                    self.refresh_channels();
+                    self.select_channel(info.id);
+                }
+                Err(err) => self.toast_error(format!("Канал не создан: {err}")),
+            },
+            ChannelKind::Voice => match self.run_ok(client.create_voice_channel(name)) {
+                Ok(_) => {
+                    self.refresh_channels();
+                }
+                Err(err) => self.toast_error(format!("Канал не создан: {err}")),
+            },
         }
     }
 
@@ -402,6 +504,13 @@ impl ChatApp {
                 }
                 if ui.button("VPN").clicked() {
                     self.toggle_vpn();
+                }
+                if ui
+                    .button("🖥")
+                    .on_hover_text("Демонстрация экрана")
+                    .clicked()
+                {
+                    self.toggle_screen_share();
                 }
             });
         });
@@ -716,6 +825,64 @@ impl ChatApp {
                     });
                 });
         }
+        if let Some(room) = self.voice_room.clone() {
+            let name = self
+                .channels
+                .iter()
+                .find(|channel| channel.id == room.channel)
+                .map_or_else(
+                    || "голосовой канал".to_owned(),
+                    |channel| channel.name.clone(),
+                );
+            egui::Area::new(egui::Id::new("rustcord_voice_bar"))
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 8.0])
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(theme::PANEL)
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("🔊 {name} · {}", room.peers.len() + 1));
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} · {} кбит/с",
+                                        room.codec, room.kbps
+                                    ))
+                                    .small()
+                                    .color(theme::MUTED),
+                                );
+                                let mute = if self.voice_muted {
+                                    "🔇 Вкл. микрофон"
+                                } else {
+                                    "🔊 Выкл. микрофон"
+                                };
+                                if ui.button(mute).clicked() {
+                                    self.toggle_voice_mute();
+                                }
+                                if ui.button("Выйти").clicked() {
+                                    self.leave_voice();
+                                }
+                            });
+                        });
+                });
+        }
+        if self.screen_viewer {
+            let mut open = true;
+            egui::Window::new("Демонстрация экрана")
+                .open(&mut open)
+                .default_size([960.0, 580.0])
+                .resizable(true)
+                .show(ctx, |ui| {
+                    if let Some(texture) = &self.screen_texture {
+                        let width = ui.available_width().min(1280.0);
+                        ui.add(egui::Image::from_texture(texture).max_width(width));
+                    } else {
+                        ui.label("Ожидание кадров…");
+                    }
+                });
+            self.screen_viewer = open;
+        }
         if let Some(peer) = self.active_call {
             let name = self.display_name_for(peer);
             egui::Area::new(egui::Id::new("rustcord_call_bar"))
@@ -745,7 +912,81 @@ impl ChatApp {
         }
     }
 
+    fn join_voice(&mut self, channel: ChannelId) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        match self.run_ok(client.join_voice(channel)) {
+            Ok(room) => {
+                self.voice_room = Some(room);
+                self.voice_muted = false;
+                self.active_call = None;
+                self.incoming_call = None;
+            }
+            Err(err) => self.toast_error(format!("Голос: {err}")),
+        }
+    }
+
+    fn leave_voice(&mut self) {
+        if let Some(client) = self.client.clone() {
+            let _ = self.block_on(client.leave_voice());
+        }
+        self.voice_room = None;
+        self.voice_muted = false;
+    }
+
+    fn toggle_voice_mute(&mut self) {
+        let muted = !self.voice_muted;
+        if let Some(client) = self.client.clone() {
+            self.voice_muted = self
+                .block_on(client.set_voice_muted(muted))
+                .unwrap_or(muted);
+        }
+    }
+
+    fn toggle_screen_share(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.screen_sharing {
+            let _ = self.block_on(client.stop_screen_share());
+            self.screen_sharing = false;
+            self.toast_info("Демонстрация остановлена");
+            return;
+        }
+        match self.run_ok(client.start_screen_share()) {
+            Ok(()) => {
+                self.screen_sharing = true;
+                self.toast_info("Демонстрация экрана начата");
+            }
+            Err(err) => self.toast_error(format!("Экран: {err}")),
+        }
+    }
+
+    fn poll_screen(&mut self, ctx: &egui::Context) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some((_from, seq, data)) = client.last_screen_frame() else {
+            return;
+        };
+        if seq == self.screen_last_seq && self.screen_texture.is_some() {
+            return;
+        }
+        let Ok(decoded) = image::load_from_memory(&data) else {
+            return;
+        };
+        let rgba = decoded.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        self.screen_texture =
+            Some(ctx.load_texture(format!("screen-{seq}"), color, egui::TextureOptions::LINEAR));
+        self.screen_last_seq = seq;
+        self.screen_viewer = true;
+    }
+
     fn start_call(&mut self, peer: NodeId) {
+        self.leave_voice();
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -812,6 +1053,12 @@ impl ChatApp {
                     egui::TextEdit::singleline(&mut self.settings_tenor),
                 );
                 ui.add_space(6.0);
+                ui.checkbox(&mut self.settings_light, "Светлая тема");
+                ui.horizontal(|ui| {
+                    ui.label("Масштаб интерфейса");
+                    ui.add(egui::Slider::new(&mut self.settings_scale, 80..=140).suffix("%"));
+                });
+                ui.add_space(6.0);
                 ui.label(egui::RichText::new("Каталог данных").color(theme::MUTED));
                 ui.monospace(self.data_dir.display().to_string());
                 ui.add_space(6.0);
@@ -836,24 +1083,30 @@ impl ChatApp {
                         }
                     }
                     if ui.button("Сохранить").clicked() {
-                        self.save_settings();
+                        self.save_settings(ui.ctx());
                     }
                 });
             });
         self.show_settings = open;
     }
 
-    /// Persists the settings modal into the config file.
-    fn save_settings(&mut self) {
+    /// Persists the settings modal into the config file and applies the theme.
+    fn save_settings(&mut self, ctx: &egui::Context) {
         self.cfg.display_name = self.settings_name.trim().to_string();
         if self.cfg.display_name.is_empty() {
             self.cfg.display_name = crate::config::default_display_name();
         }
         let key = self.settings_tenor.trim().to_string();
         self.cfg.tenor_key = if key.is_empty() { None } else { Some(key) };
+        self.cfg.light_theme = self.settings_light;
+        self.cfg.ui_scale_percent = self.settings_scale.clamp(80, 140);
         match self.cfg.save(&self.data_dir) {
             Ok(()) => {
                 self.display_name = self.cfg.display_name.clone();
+                theme::apply(ctx, !self.cfg.light_theme);
+                ctx.set_zoom_factor(
+                    f32::from(u16::try_from(self.cfg.ui_scale_percent).unwrap_or(100)) / 100.0,
+                );
                 if let Some(client) = self.client.clone() {
                     let _ = self.block_on(client.set_presence(PresenceStatus::Online));
                 }

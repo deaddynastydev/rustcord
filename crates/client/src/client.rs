@@ -1,13 +1,16 @@
 //! [`Client`] implementation: the public API, the overlay event pump, and
 //! the blob download pipeline.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustcord_crypto::{Identity, random_network_secret};
+use rustcord_media::Screenshot;
 use rustcord_overlay::{Overlay, OverlayConfig, OverlayEvent, OverlayHandle, PeerSnapshot};
 use rustcord_proto::{
     BlobId, BlobKind, BlobMeta, ChannelId, ChannelInfo, ChannelKind, Frame, GuildId, Invite,
@@ -15,7 +18,8 @@ use rustcord_proto::{
     derive_network_id, hex_encode, now_unix_ms,
 };
 use rustcord_store::Store;
-use rustcord_voice::{AudioEngine, ulaw};
+use rustcord_voice::AudioEngine;
+use rustcord_voice::codec::{VoiceCodec, VoiceDecoder, VoiceEncoder, codec_for_network};
 use rustcord_vpn as vpn;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -36,7 +40,7 @@ const SEARCH_LIMIT: usize = 100;
 /// Grace period when awaiting a clean pump shutdown before aborting it.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
-/// Events emitted by the client (`docs/OVERLAY-CLIENT.md` Р’В§2.2).
+/// Events emitted by the client (`docs/OVERLAY-CLIENT.md` Р В РІР‚в„ўР вЂ™Р’В§2.2).
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     /// The client finished starting up.
@@ -132,6 +136,12 @@ pub(crate) struct Inner {
     pub vpn: tokio::sync::Mutex<Option<VpnHandle>>,
     /// The active call, if any.
     pub call: tokio::sync::Mutex<Option<ActiveCall>>,
+    /// The voice room currently joined, if any.
+    pub room: tokio::sync::Mutex<Option<VoiceRoom>>,
+    /// Active outgoing screen share.
+    pub screen: tokio::sync::Mutex<Option<ScreenShare>>,
+    /// Last received screen frame.
+    pub last_screen: Arc<Mutex<Option<ScreenFrame>>>,
 }
 
 /// A running TUN tunnel.
@@ -182,6 +192,7 @@ pub(crate) struct ActiveCall {
     muted: bool,
     audio: Option<AudioEngine>,
     task: Option<JoinHandle<()>>,
+    decoder: VoiceDecoder,
 }
 
 fn call_snapshot(call: &ActiveCall) -> CallSnapshot {
@@ -208,6 +219,77 @@ fn stop_call(call: ActiveCall) {
         task.abort();
     }
     drop(call.audio);
+}
+
+/// Snapshot of the active voice room.
+#[derive(Debug, Clone)]
+pub struct VoiceRoomSnapshot {
+    /// Voice channel.
+    pub channel: ChannelId,
+    /// Nodes currently in the room.
+    pub peers: Vec<NodeId>,
+    /// Current codec name.
+    pub codec: &'static str,
+    /// Current bitrate in kbit/s.
+    pub kbps: u32,
+}
+
+#[derive(Default)]
+struct LossStats {
+    expected: u32,
+    received: u32,
+}
+
+pub(crate) struct VoiceRoom {
+    channel: ChannelId,
+    peers: Arc<Mutex<HashSet<NodeId>>>,
+    audio: AudioEngine,
+    send_task: JoinHandle<()>,
+    adapt_task: JoinHandle<()>,
+    encoder: Arc<Mutex<VoiceEncoder>>,
+    decoders: HashMap<NodeId, VoiceDecoder>,
+    last_seq: HashMap<NodeId, u32>,
+    loss: Arc<Mutex<LossStats>>,
+}
+
+fn room_snapshot(room: &VoiceRoom) -> VoiceRoomSnapshot {
+    let peers = room
+        .peers
+        .lock()
+        .map(|peers| {
+            let mut nodes: Vec<NodeId> = peers.iter().copied().collect();
+            nodes.sort_by_key(std::string::ToString::to_string);
+            nodes
+        })
+        .unwrap_or_default();
+    let (codec, kbps) = room.encoder.lock().map_or(("-", 0), |encoder| {
+        (encoder.codec().name(), encoder.codec().bitrate_kbps())
+    });
+    VoiceRoomSnapshot {
+        channel: room.channel,
+        peers,
+        codec,
+        kbps,
+    }
+}
+
+fn stop_room(room: VoiceRoom) {
+    room.send_task.abort();
+    room.adapt_task.abort();
+    drop(room.audio);
+}
+
+pub(crate) struct ScreenShare {
+    stop: Arc<AtomicBool>,
+    capture_task: std::thread::JoinHandle<()>,
+    send_task: JoinHandle<()>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ScreenFrame {
+    from: NodeId,
+    seq: u32,
+    data: Vec<u8>,
 }
 
 /// The Rustcord client: identity + store + overlay orchestration.
@@ -284,6 +366,9 @@ impl Client {
             tasks: Mutex::new(Vec::new()),
             vpn: tokio::sync::Mutex::new(None),
             call: tokio::sync::Mutex::new(None),
+            room: tokio::sync::Mutex::new(None),
+            screen: tokio::sync::Mutex::new(None),
+            last_screen: Arc::new(Mutex::new(None)),
         });
 
         let pump = tokio::spawn(pump_loop(Arc::clone(&inner), overlay_rx, shutdown_rx));
@@ -409,6 +494,7 @@ impl Client {
             muted: false,
             audio: None,
             task: None,
+            decoder: VoiceDecoder::default(),
         });
         let _ = self
             .inner
@@ -440,7 +526,10 @@ impl Client {
     pub async fn accept_call(&self) -> Result<(), ClientError> {
         let mut guard = self.inner.call.lock().await;
         let Some(call) = guard.as_mut() else {
-            return Err(ClientError::Config("нет входящего звонка".to_owned()));
+            return Err(ClientError::Config(
+                "Р Р…Р ВµРЎвЂљ Р Р†РЎвЂ¦Р С•Р Т‘РЎРЏРЎвЂ°Р ВµР С–Р С• Р В·Р Р†Р С•Р Р…Р С”Р В°"
+                    .to_owned(),
+            ));
         };
         if call.status != CallStatus::Incoming && call.status != CallStatus::Ringing {
             return Ok(());
@@ -543,6 +632,271 @@ impl Client {
             return muted;
         }
         false
+    }
+
+    /// Joins a voice room, leaving any call or previous room first.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Audio`] when the microphone/speaker cannot open.
+    #[allow(clippy::too_many_lines)]
+    pub async fn join_voice(&self, channel: ChannelId) -> Result<VoiceRoomSnapshot, ClientError> {
+        self.hangup().await;
+        let mut guard = self.inner.room.lock().await;
+        if let Some(room) = guard.as_ref()
+            && room.channel == channel
+        {
+            return Ok(room_snapshot(room));
+        }
+        if let Some(old) = guard.take() {
+            let old_channel = old.channel;
+            stop_room(old);
+            let _ = self
+                .inner
+                .overlay
+                .broadcast(Frame::VoiceLeave {
+                    channel: old_channel,
+                })
+                .await;
+        }
+
+        let session = *channel.as_bytes();
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let encoder = Arc::new(Mutex::new(VoiceEncoder::new(VoiceCodec::Pcm256)));
+        let capture_encoder = Arc::clone(&encoder);
+        let audio = AudioEngine::start(move |pcm| {
+            if let Ok(mut encoder) = capture_encoder.lock() {
+                let payload = encoder.encode(&pcm);
+                let _ = frame_tx.send(payload);
+            }
+        })
+        .map_err(|err| ClientError::Audio(err.to_string()))?;
+
+        let peers = Arc::new(Mutex::new(HashSet::new()));
+        let send_peers = Arc::clone(&peers);
+        let overlay = self.inner.overlay.clone();
+        let send_task = tokio::spawn(async move {
+            let mut seq = 0u32;
+            while let Some(payload) = frame_rx.recv().await {
+                let targets: Vec<NodeId> = send_peers
+                    .lock()
+                    .map(|peers| peers.iter().copied().collect())
+                    .unwrap_or_default();
+                for peer in targets {
+                    let _ = overlay
+                        .send(
+                            peer,
+                            Frame::CallAudio {
+                                session,
+                                seq,
+                                payload: payload.clone(),
+                            },
+                        )
+                        .await;
+                }
+                seq = seq.wrapping_add(1);
+            }
+        });
+
+        let loss = Arc::new(Mutex::new(LossStats::default()));
+        let adapt_encoder = Arc::clone(&encoder);
+        let adapt_peers = Arc::clone(&peers);
+        let adapt_loss = Arc::clone(&loss);
+        let adapt_overlay = self.inner.overlay.clone();
+        let adapt_task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let members: HashSet<NodeId> = adapt_peers
+                    .lock()
+                    .map(|peers| peers.clone())
+                    .unwrap_or_default();
+                let worst_rtt = adapt_overlay
+                    .peers()
+                    .into_iter()
+                    .filter(|peer| members.contains(&peer.node))
+                    .map(|peer| peer.rtt_ms.unwrap_or(250))
+                    .max()
+                    .unwrap_or(250);
+                let loss_pct = {
+                    let mut stats = adapt_loss
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let pct = if stats.expected == 0 {
+                        0.0
+                    } else {
+                        f32::from(
+                            u16::try_from(stats.expected.saturating_sub(stats.received))
+                                .unwrap_or(u16::MAX),
+                        ) / f32::from(u16::try_from(stats.expected).unwrap_or(u16::MAX))
+                            * 100.0
+                    };
+                    stats.expected = 0;
+                    stats.received = 0;
+                    pct
+                };
+                let codec = codec_for_network(worst_rtt, loss_pct);
+                if let Ok(mut encoder) = adapt_encoder.lock() {
+                    encoder.set_codec(codec);
+                }
+            }
+        });
+
+        let room = VoiceRoom {
+            channel,
+            peers,
+            audio,
+            send_task,
+            adapt_task,
+            encoder,
+            decoders: HashMap::new(),
+            last_seq: HashMap::new(),
+            loss,
+        };
+        let snapshot = room_snapshot(&room);
+        *guard = Some(room);
+        drop(guard);
+        let _ = self
+            .inner
+            .overlay
+            .broadcast(Frame::VoiceJoin { channel })
+            .await;
+        Ok(snapshot)
+    }
+
+    /// Leaves the current voice room.
+    pub async fn leave_voice(&self) {
+        let mut guard = self.inner.room.lock().await;
+        if let Some(room) = guard.take() {
+            let channel = room.channel;
+            stop_room(room);
+            drop(guard);
+            let _ = self
+                .inner
+                .overlay
+                .broadcast(Frame::VoiceLeave { channel })
+                .await;
+        }
+    }
+
+    /// Snapshot of the active voice room.
+    pub async fn voice_room(&self) -> Option<VoiceRoomSnapshot> {
+        self.inner.room.lock().await.as_ref().map(room_snapshot)
+    }
+
+    /// Mutes or unmutes the room microphone; returns the new state.
+    pub async fn set_voice_muted(&self, muted: bool) -> bool {
+        let mut guard = self.inner.room.lock().await;
+        if let Some(room) = guard.as_mut() {
+            room.audio.set_muted(muted);
+            return muted;
+        }
+        false
+    }
+
+    /// Starts sharing the primary monitor (1280x720 JPEG, up to 60 fps).
+    ///
+    /// # Errors
+    /// Fails when no monitor is available or the capture thread cannot start.
+    pub async fn start_screen_share(&self) -> Result<(), ClientError> {
+        let mut guard = self.inner.screen.lock().await;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let monitor = Screenshot::monitors()
+            .map_err(|err| ClientError::Config(err.to_string()))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| ClientError::Config("нет монитора для захвата".to_owned()))?;
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let monitor_id = monitor.id;
+        let capture_task = std::thread::Builder::new()
+            .name("rustcord-screen".to_owned())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let started = std::time::Instant::now();
+                    if let Ok(jpeg) = Screenshot::capture_jpeg(monitor_id, 1280, 720, 45)
+                        && jpeg.len() < 60_000
+                    {
+                        let _ = frame_tx.send(jpeg);
+                    }
+                    if let Some(rest) = Duration::from_millis(16).checked_sub(started.elapsed()) {
+                        std::thread::sleep(rest);
+                    }
+                }
+            })
+            .map_err(|err| ClientError::Config(err.to_string()))?;
+
+        let overlay = self.inner.overlay.clone();
+        let room_peers = self
+            .inner
+            .room
+            .lock()
+            .await
+            .as_ref()
+            .map(|room| Arc::clone(&room.peers));
+        let send_task = tokio::spawn(async move {
+            let mut seq = 0u32;
+            while let Some(data) = frame_rx.recv().await {
+                let targets: Vec<NodeId> = room_peers.as_ref().map_or_else(
+                    || overlay.peers().into_iter().map(|peer| peer.node).collect(),
+                    |peers| {
+                        peers
+                            .lock()
+                            .map(|peers| peers.iter().copied().collect())
+                            .unwrap_or_default()
+                    },
+                );
+                for peer in targets {
+                    let _ = overlay
+                        .send(
+                            peer,
+                            Frame::ScreenFrame {
+                                session: [0u8; 16],
+                                seq,
+                                width: 1280,
+                                height: 720,
+                                data: data.clone(),
+                            },
+                        )
+                        .await;
+                }
+                seq = seq.wrapping_add(1);
+            }
+        });
+        *guard = Some(ScreenShare {
+            stop,
+            capture_task,
+            send_task,
+        });
+        Ok(())
+    }
+
+    /// Stops the outgoing screen share.
+    pub async fn stop_screen_share(&self) {
+        let mut guard = self.inner.screen.lock().await;
+        if let Some(share) = guard.take() {
+            share.stop.store(true, Ordering::Relaxed);
+            let _ = share.capture_task.join();
+            share.send_task.abort();
+        }
+    }
+
+    /// Whether this node is sharing its screen.
+    #[must_use]
+    pub async fn screen_sharing(&self) -> bool {
+        self.inner.screen.lock().await.is_some()
+    }
+
+    /// Latest received screen frame `(from, seq, jpeg)`.
+    #[must_use]
+    pub fn last_screen_frame(&self) -> Option<(NodeId, u32, Vec<u8>)> {
+        self.inner
+            .last_screen
+            .lock()
+            .ok()
+            .and_then(|frame| frame.clone())
+            .map(|frame| (frame.from, frame.seq, frame.data))
     }
 
     fn spawn_audio(
@@ -770,6 +1124,22 @@ impl Client {
     /// # Errors
     /// Fails on an empty name or a persistence error.
     pub async fn create_channel(&self, name: String) -> Result<ChannelInfo, ClientError> {
+        self.create_channel_kind(name, ChannelKind::Text).await
+    }
+
+    /// Creates a voice channel (or returns the existing one).
+    ///
+    /// # Errors
+    /// Fails when the name is empty or the store cannot persist it.
+    pub async fn create_voice_channel(&self, name: String) -> Result<ChannelInfo, ClientError> {
+        self.create_channel_kind(name, ChannelKind::Voice).await
+    }
+
+    async fn create_channel_kind(
+        &self,
+        name: String,
+        kind: ChannelKind,
+    ) -> Result<ChannelInfo, ClientError> {
         let name = name.trim().to_string();
         if name.is_empty() {
             return Err(ClientError::Config(
@@ -793,7 +1163,7 @@ impl Client {
             id,
             guild: Some(self.inner.state.guild.id),
             name,
-            kind: ChannelKind::Text,
+            kind,
             topic: None,
         };
         self.inner.state.merge_channel(info.clone());
@@ -938,8 +1308,10 @@ fn start_audio(
     muted: bool,
 ) -> Result<(AudioEngine, JoinHandle<()>), ClientError> {
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    let engine = AudioEngine::start(move |frame| {
-        let _ = frame_tx.send(frame);
+    let mut encoder = VoiceEncoder::new(VoiceCodec::Pcm256);
+    let engine = AudioEngine::start(move |pcm| {
+        let payload = encoder.encode(&pcm);
+        let _ = frame_tx.send(payload);
     })
     .map_err(|err| ClientError::Audio(err.to_string()))?;
     engine.set_muted(muted);
@@ -1001,6 +1373,7 @@ async fn handle_call_signal(
                 muted: false,
                 audio: None,
                 task: None,
+                decoder: VoiceDecoder::default(),
             });
             drop(guard);
             let _ = inner
@@ -1108,6 +1481,16 @@ async fn handle_overlay_event(inner: &Inner, event: OverlayEvent) -> Result<(), 
         }
         OverlayEvent::PeerDown { node, .. } => {
             let _ = inner.store.remove_peer(&node);
+            {
+                let mut room_guard = inner.room.lock().await;
+                if let Some(room) = room_guard.as_mut() {
+                    if let Ok(mut peers) = room.peers.lock() {
+                        peers.remove(&node);
+                    }
+                    room.decoders.remove(&node);
+                    room.last_seq.remove(&node);
+                }
+            }
             let mut guard = inner.call.lock().await;
             if guard.as_ref().is_some_and(|call| call.peer == node) {
                 if let Some(call) = guard.take() {
@@ -1261,16 +1644,97 @@ async fn handle_frame(inner: &Inner, from: NodeId, frame: Frame) -> Result<(), C
             seq,
             payload,
         } => {
-            let mut guard = inner.call.lock().await;
-            if let Some(call) = guard.as_mut()
-                && call.status == CallStatus::Active
-                && call.peer == from
-                && call.session == session
-                && let Some(audio) = &call.audio
+            let mut handled = false;
             {
-                audio.play(&ulaw::decode(&payload));
+                let mut room_guard = inner.room.lock().await;
+                if let Some(room) = room_guard.as_mut()
+                    && *room.channel.as_bytes() == session
+                    && room.peers.lock().is_ok_and(|peers| peers.contains(&from))
+                {
+                    if let Some(last) = room.last_seq.get(&from).copied() {
+                        let gap = seq.saturating_sub(last).saturating_sub(1);
+                        if let Ok(mut stats) = room.loss.lock() {
+                            stats.expected = stats.expected.saturating_add(1 + gap);
+                            stats.received = stats.received.saturating_add(1);
+                        }
+                    }
+                    room.last_seq.insert(from, seq);
+                    let samples = room.decoders.entry(from).or_default().decode(&payload);
+                    room.audio.mix(&samples);
+                    handled = true;
+                }
             }
-            let _ = seq;
+            if !handled {
+                let mut guard = inner.call.lock().await;
+                if let Some(call) = guard.as_mut()
+                    && call.status == CallStatus::Active
+                    && call.peer == from
+                    && call.session == session
+                {
+                    let samples = call.decoder.decode(&payload);
+                    if let Some(audio) = &call.audio {
+                        audio.mix(&samples);
+                    }
+                }
+            }
+        }
+        Frame::VoiceJoin { channel } => {
+            let mut guard = inner.room.lock().await;
+            if let Some(room) = guard.as_mut()
+                && room.channel == channel
+            {
+                if let Ok(mut peers) = room.peers.lock() {
+                    peers.insert(from);
+                }
+                let roster: Vec<NodeId> = room
+                    .peers
+                    .lock()
+                    .map(|peers| peers.iter().copied().collect())
+                    .unwrap_or_default();
+                let _ = inner
+                    .overlay
+                    .send(
+                        from,
+                        Frame::VoiceRoster {
+                            channel,
+                            peers: roster,
+                        },
+                    )
+                    .await;
+            }
+        }
+        Frame::VoiceLeave { channel } => {
+            let mut guard = inner.room.lock().await;
+            if let Some(room) = guard.as_mut()
+                && room.channel == channel
+            {
+                if let Ok(mut peers) = room.peers.lock() {
+                    peers.remove(&from);
+                }
+                room.decoders.remove(&from);
+                room.last_seq.remove(&from);
+            }
+        }
+        Frame::VoiceRoster { channel, peers } => {
+            let mut guard = inner.room.lock().await;
+            if let Some(room) = guard.as_mut()
+                && room.channel == channel
+                && let Ok(mut set) = room.peers.lock()
+            {
+                for peer in peers {
+                    if peer != inner.identity.node_id() {
+                        set.insert(peer);
+                    }
+                }
+                set.insert(from);
+            }
+        }
+        Frame::ScreenFrame { seq, data, .. } => {
+            if data.len() < 200_000
+                && let Ok(mut slot) = inner.last_screen.lock()
+            {
+                *slot = Some(ScreenFrame { from, seq, data });
+            }
         }
         Frame::BlobChunk { .. }
         | Frame::BlobRequest { .. }

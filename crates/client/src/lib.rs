@@ -8,7 +8,7 @@
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss
 )]
-// The В§2.2 API contract fixes these methods as `async` even where the body
+// The Р’В§2.2 API contract fixes these methods as `async` even where the body
 // currently has no await point.
 #![allow(clippy::unused_async, clippy::unused_async_trait_impl)]
 // `ClientError` embeds `StoreError`, which embeds redb's large (160+ byte)
@@ -17,7 +17,7 @@
 #![allow(clippy::result_large_err)]
 
 //! The Rustcord client: orchestrates identity, storage, and the UDP overlay
-//! into one high-level API (`docs/OVERLAY-CLIENT.md` В§2).
+//! into one high-level API (`docs/OVERLAY-CLIENT.md` Р’В§2).
 //!
 //! [`Client::start`] loads (or creates) the local identity in `data_dir`,
 //! opens the embedded [`rustcord_store::Store`], ensures the deterministic
@@ -32,6 +32,6 @@ mod client;
 mod sniff;
 mod state;
 
-pub use client::{CallSnapshot, CallStatus, Client, ClientEvent};
+pub use client::{CallSnapshot, CallStatus, Client, ClientEvent, VoiceRoomSnapshot};
 pub use config::ClientConfig;
 pub use error::ClientError;

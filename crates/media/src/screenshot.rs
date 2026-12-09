@@ -69,6 +69,26 @@ impl Screenshot {
         );
         rgba_to_png(cropped.to_image())
     }
+
+    /// Capture a monitor as JPEG, downscaled into `max_width`x`max_height`.
+    ///
+    /// # Errors
+    /// Unknown monitor id, capture or JPEG encoding failure.
+    pub fn capture_jpeg(id: u32, max_width: u32, max_height: u32, quality: u8) -> Result<Vec<u8>> {
+        let monitor = find_monitor(id)?;
+        let image = monitor.capture_image()?;
+        let dynamic = image::DynamicImage::ImageRgba8(image);
+        let scaled = if dynamic.width() > max_width || dynamic.height() > max_height {
+            dynamic.resize(max_width, max_height, image::imageops::FilterType::Triangle)
+        } else {
+            dynamic
+        };
+        let rgb = scaled.to_rgb8();
+        let mut out = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        encoder.encode_image(&image::DynamicImage::ImageRgb8(rgb))?;
+        Ok(out)
+    }
 }
 
 fn monitor_info(monitor: &xcap::Monitor) -> Result<MonitorInfo> {

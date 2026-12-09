@@ -20,6 +20,16 @@ pub struct AppConfig {
     /// Tenor GIF API key, optional.
     #[serde(default)]
     pub tenor_key: Option<String>,
+    /// Light theme instead of the default dark one.
+    #[serde(default)]
+    pub light_theme: bool,
+    /// Interface scale in percent (80–140, 100 = default).
+    #[serde(default = "default_scale_percent")]
+    pub ui_scale_percent: u32,
+}
+
+fn default_scale_percent() -> u32 {
+    100
 }
 
 impl AppConfig {
