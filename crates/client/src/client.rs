@@ -416,6 +416,29 @@ impl Client {
         let pump = tokio::spawn(pump_loop(Arc::clone(&inner), overlay_rx, shutdown_rx));
         state::lock(&inner.tasks).push(pump);
 
+        // UDP can drop the one-shot GuildSync; rebroadcast periodically so
+        // channels created on one device appear on the others.
+        let mut sync_stop = inner.shutdown_tx.subscribe();
+        let sync_inner = Arc::clone(&inner);
+        let sync_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {
+                        let _ = sync_inner
+                            .overlay
+                            .broadcast(guild_sync_frame(&sync_inner))
+                            .await;
+                    }
+                    _ = sync_stop.changed() => {
+                        if *sync_stop.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        state::lock(&inner.tasks).push(sync_task);
+
         let client = Client { inner };
         let _ = client
             .inner
