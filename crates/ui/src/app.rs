@@ -99,6 +99,7 @@ pub struct ChatApp {
     rx: std_mpsc::Receiver<ClientEvent>,
 
     screen: Screen,
+    splash: crate::splash::Splash,
     cfg: AppConfig,
     data_dir: PathBuf,
     ctx: egui::Context,
@@ -204,6 +205,7 @@ impl ChatApp {
             events_tx,
             rx,
             screen: Screen::Setup,
+            splash: crate::splash::Splash::new(),
             ctx: cc.egui_ctx.clone(),
             theme: theme_cfg,
             networks,

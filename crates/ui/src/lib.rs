@@ -35,6 +35,7 @@ mod app;
 pub mod config;
 pub mod helpers;
 pub mod icons;
+mod splash;
 mod theme;
 
 pub use app::ChatApp;

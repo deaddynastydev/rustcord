@@ -14,8 +14,16 @@ use crate::{helpers, icons, theme};
 
 impl eframe::App for ChatApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.handle_dropped_files(ui.ctx());
         self.pump_events();
+        if self.splash.active() {
+            self.splash.draw(ui.ctx(), &self.theme);
+            // Always keep the loop alive: the final splash frame must schedule
+            // one more repaint so the chat gets drawn even without input.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+            return;
+        }
+        self.handle_dropped_files(ui.ctx());
         self.poll_gif(ui.ctx());
         self.poll_screen(ui.ctx());
         if self.last_members_refresh.elapsed() >= std::time::Duration::from_secs(2) {
