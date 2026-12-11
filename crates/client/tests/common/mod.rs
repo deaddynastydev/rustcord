@@ -58,6 +58,8 @@ pub fn config(
         bootstrap,
         tenor_key: None,
         bind: Some("127.0.0.1:0".parse().expect("valid bind address")),
+        audio_input: None,
+        audio_output: None,
     }
 }
 

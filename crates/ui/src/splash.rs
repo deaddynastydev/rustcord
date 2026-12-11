@@ -63,10 +63,8 @@ impl Splash {
 
         let with_alpha = |value: f32| (value * alpha).clamp(0.0, 1.0);
         let white = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha) as u8);
-        let glass_fill =
-            Color32::from_rgba_unmultiplied(255, 255, 255, (34.0 * alpha) as u8);
-        let highlight =
-            Color32::from_rgba_unmultiplied(255, 255, 255, (120.0 * alpha) as u8);
+        let glass_fill = Color32::from_rgba_unmultiplied(255, 255, 255, (34.0 * alpha) as u8);
+        let highlight = Color32::from_rgba_unmultiplied(255, 255, 255, (120.0 * alpha) as u8);
         let string = Color32::from_rgba_unmultiplied(
             theme.muted().r(),
             theme.muted().g(),
@@ -212,11 +210,7 @@ fn draw_glass(
         point(width * 0.36, height * 0.5),
         point(-width * 0.36, height * 0.5),
     ];
-    painter.add(Shape::convex_polygon(
-        outline,
-        fill,
-        Stroke::new(2.0, line),
-    ));
+    painter.add(Shape::convex_polygon(outline, fill, Stroke::new(2.0, line)));
 
     // Open rim (ellipse) so the glass reads as empty and open.
     let rim: Vec<Pos2> = (0..=40)

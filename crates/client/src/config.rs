@@ -23,6 +23,10 @@ pub struct ClientConfig {
     /// Overlay UDP bind address; `None` binds `0.0.0.0:47811`. Tests bind
     /// `127.0.0.1:0`.
     pub bind: Option<SocketAddr>,
+    /// Preferred microphone device name (`None` = OS default).
+    pub audio_input: Option<String>,
+    /// Preferred speaker device name (`None` = OS default).
+    pub audio_output: Option<String>,
 }
 
 impl Default for ClientConfig {
@@ -34,6 +38,8 @@ impl Default for ClientConfig {
             bootstrap: Vec::new(),
             tenor_key: None,
             bind: None,
+            audio_input: None,
+            audio_output: None,
         }
     }
 }

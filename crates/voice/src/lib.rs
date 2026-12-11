@@ -17,4 +17,4 @@ pub mod ulaw;
 
 pub use adpcm::AdpcmState;
 pub use codec::{FRAME_SAMPLES, VoiceCodec, VoiceDecoder, VoiceEncoder, codec_for_network};
-pub use engine::{AudioEngine, Result, VoiceError};
+pub use engine::{AudioConfig, AudioEngine, Result, VoiceError, input_devices, output_devices};

@@ -276,6 +276,10 @@ impl ChatApp {
                         self.settings_light = self.cfg.light_theme;
                         self.settings_scale = self.cfg.ui_scale_percent;
                         self.settings_theme = self.cfg.theme.clone();
+                        self.settings_input = self.cfg.audio_input.clone().unwrap_or_default();
+                        self.settings_output = self.cfg.audio_output.clone().unwrap_or_default();
+                        self.input_devices = rustcord_voice::input_devices();
+                        self.output_devices = rustcord_voice::output_devices();
                         self.show_settings = true;
                     }
                 });
@@ -1335,8 +1339,12 @@ impl ChatApp {
         let mut open = self.show_settings;
         egui::Window::new("Настройки")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .default_width(440.0)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(640.0)
+                    .show(ui, |ui| {
                 ui.label("Отображаемое имя");
                 ui.add_sized(
                     [320.0, 26.0],
@@ -1386,6 +1394,24 @@ impl ChatApp {
                     ui.add(egui::Slider::new(&mut self.settings_scale, 80..=140).suffix("%"));
                 });
                 ui.add_space(6.0);
+                ui.separator();
+                ui.label("Устройства ввода/вывода");
+                device_combo(
+                    ui,
+                    "Микрофон",
+                    &mut self.settings_input,
+                    &self.input_devices,
+                );
+                device_combo(
+                    ui,
+                    "Динамики",
+                    &mut self.settings_output,
+                    &self.output_devices,
+                );
+                if ui.button("Обновить список устройств").clicked() {
+                    self.input_devices = rustcord_voice::input_devices();
+                    self.output_devices = rustcord_voice::output_devices();
+                }
                 ui.label(egui::RichText::new("Каталог данных").color(self.theme.muted()));
                 ui.monospace(self.data_dir.display().to_string());
                 ui.add_space(6.0);
@@ -1419,6 +1445,7 @@ impl ChatApp {
                         self.save_settings(ui.ctx());
                     }
                 });
+                    });
             });
         self.show_settings = open;
     }
@@ -1435,6 +1462,16 @@ impl ChatApp {
         self.cfg.light_theme = self.settings_theme.is_light();
         self.theme = self.settings_theme.clone();
         self.cfg.ui_scale_percent = self.settings_scale.clamp(80, 140);
+        self.cfg.audio_input = if self.settings_input.is_empty() {
+            None
+        } else {
+            Some(self.settings_input.clone())
+        };
+        self.cfg.audio_output = if self.settings_output.is_empty() {
+            None
+        } else {
+            Some(self.settings_output.clone())
+        };
         match self.cfg.save(&self.data_dir) {
             Ok(()) => {
                 self.display_name = self.cfg.display_name.clone();
@@ -1443,6 +1480,10 @@ impl ChatApp {
                     f32::from(u16::try_from(self.cfg.ui_scale_percent).unwrap_or(100)) / 100.0,
                 );
                 if let Some(client) = self.client.clone() {
+                    client.set_audio_devices(
+                        self.cfg.audio_input.clone(),
+                        self.cfg.audio_output.clone(),
+                    );
                     let _ = self.block_on(client.set_presence(PresenceStatus::Online));
                 }
                 self.refresh_members();
@@ -1512,5 +1553,29 @@ fn color_row(ui: &mut egui::Ui, label: &str, value: &mut [u8; 3]) {
         if ui.color_edit_button_srgba(&mut color).changed() {
             *value = [color.r(), color.g(), color.b()];
         }
+    });
+}
+
+fn device_combo(ui: &mut egui::Ui, label: &str, value: &mut String, devices: &[String]) {
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_label(label)
+            .selected_text(if value.is_empty() {
+                "По умолчанию".to_owned()
+            } else {
+                value.clone()
+            })
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(value.is_empty(), "По умолчанию")
+                    .clicked()
+                {
+                    value.clear();
+                }
+                for device in devices {
+                    if ui.selectable_label(value == device, device).clicked() {
+                        device.clone_into(value);
+                    }
+                }
+            });
     });
 }

@@ -18,8 +18,8 @@ use rustcord_proto::{
     derive_network_id, hex_encode, now_unix_ms,
 };
 use rustcord_store::Store;
-use rustcord_voice::AudioEngine;
 use rustcord_voice::codec::{VoiceCodec, VoiceDecoder, VoiceEncoder, codec_for_network};
+use rustcord_voice::{AudioConfig, AudioEngine};
 use rustcord_vpn as vpn;
 use rustcord_webrtc::{WebRtcEvent, WebRtcSession};
 use tokio::sync::{mpsc, watch};
@@ -131,6 +131,7 @@ pub(crate) struct Inner {
     pub state: State,
     pub blobs_dir: PathBuf,
     pub secret: [u8; 32],
+    pub audio: Mutex<AudioConfig>,
     pub shutdown_tx: watch::Sender<bool>,
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
     /// The optional TUN tunnel: writer plus the reader task.
@@ -404,6 +405,10 @@ impl Client {
             state,
             blobs_dir,
             secret,
+            audio: Mutex::new(AudioConfig {
+                input: cfg.audio_input.clone(),
+                output: cfg.audio_output.clone(),
+            }),
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
             vpn: tokio::sync::Mutex::new(None),
@@ -686,6 +691,14 @@ impl Client {
             .await;
     }
 
+    /// Updates the preferred microphone/speaker for future calls and rooms.
+    pub fn set_audio_devices(&self, input: Option<String>, output: Option<String>) {
+        if let Ok(mut config) = self.inner.audio.lock() {
+            config.input = input;
+            config.output = output;
+        }
+    }
+
     /// Snapshot of the current call for the UI.
     pub async fn call_snapshot(&self) -> Option<CallSnapshot> {
         self.inner.call.lock().await.as_ref().map(call_snapshot)
@@ -743,12 +756,19 @@ impl Client {
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let encoder = Arc::new(Mutex::new(VoiceEncoder::new(VoiceCodec::Pcm256)));
         let capture_encoder = Arc::clone(&encoder);
-        let audio = AudioEngine::start(move |pcm| {
-            if let Ok(mut encoder) = capture_encoder.lock() {
-                let payload = encoder.encode(&pcm);
-                let _ = frame_tx.send(payload);
-            }
-        })
+        let audio = AudioEngine::start_with(
+            self.inner
+                .audio
+                .lock()
+                .map(|config| config.clone())
+                .unwrap_or_default(),
+            move |pcm| {
+                if let Ok(mut encoder) = capture_encoder.lock() {
+                    let payload = encoder.encode(&pcm);
+                    let _ = frame_tx.send(payload);
+                }
+            },
+        )
         .map_err(|err| ClientError::Audio(err.to_string()))?;
 
         let peers = Arc::new(Mutex::new(HashSet::new()));
@@ -1464,14 +1484,21 @@ fn start_audio(
     let slot: AudioSlot = Arc::new(Mutex::new(None));
     let callback_slot = Arc::clone(&slot);
     let mut encoder = VoiceEncoder::new(VoiceCodec::Pcm256);
-    let engine = AudioEngine::start(move |pcm| {
-        if let Some(tx) = callback_slot.lock().ok().and_then(|slot| slot.clone()) {
-            let _ = tx.try_send(pcm);
-        } else {
-            let payload = encoder.encode(&pcm);
-            let _ = frame_tx.send(payload);
-        }
-    })
+    let engine = AudioEngine::start_with(
+        inner
+            .audio
+            .lock()
+            .map(|config| config.clone())
+            .unwrap_or_default(),
+        move |pcm| {
+            if let Some(tx) = callback_slot.lock().ok().and_then(|slot| slot.clone()) {
+                let _ = tx.try_send(pcm);
+            } else {
+                let payload = encoder.encode(&pcm);
+                let _ = frame_tx.send(payload);
+            }
+        },
+    )
     .map_err(|err| ClientError::Audio(err.to_string()))?;
     engine.set_muted(muted);
     let overlay = inner.overlay.clone();

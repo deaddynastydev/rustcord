@@ -46,6 +46,12 @@ pub struct AppConfig {
     /// Interface scale in percent (80–140, 100 = default).
     #[serde(default = "default_scale_percent")]
     pub ui_scale_percent: u32,
+    /// Preferred microphone device name.
+    #[serde(default)]
+    pub audio_input: Option<String>,
+    /// Preferred speaker device name.
+    #[serde(default)]
+    pub audio_output: Option<String>,
     /// Configured networks, in rail order.
     #[serde(default)]
     pub networks: Vec<NetworkProfile>,

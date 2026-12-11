@@ -155,6 +155,10 @@ pub struct ChatApp {
     settings_tenor: String,
     settings_light: bool,
     settings_scale: u32,
+    settings_input: String,
+    settings_output: String,
+    input_devices: Vec<String>,
+    output_devices: Vec<String>,
     settings_theme: crate::theme::ThemeConfig,
     /// `Some(draft)` while the inline new-channel field is open.
     new_channel: Option<String>,
@@ -255,6 +259,10 @@ impl ChatApp {
             settings_tenor: String::new(),
             settings_light: false,
             settings_scale: 100,
+            settings_input: String::new(),
+            settings_output: String::new(),
+            input_devices: Vec::new(),
+            output_devices: Vec::new(),
             settings_theme: theme::ThemeConfig::default(),
             new_channel: None,
             toasts: Vec::new(),
@@ -317,6 +325,8 @@ impl ChatApp {
             bootstrap,
             tenor_key: self.cfg.tenor_key.clone(),
             bind: None,
+            audio_input: self.cfg.audio_input.clone(),
+            audio_output: self.cfg.audio_output.clone(),
         };
         let (tokio_tx, mut tokio_rx) = tokio::sync::mpsc::channel::<ClientEvent>(256);
         let client = match runtime.block_on(Client::start(cfg, tokio_tx)) {

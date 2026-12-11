@@ -5088,6 +5088,7 @@ dependencies = [
  "rustcord-crypto",
  "rustcord-media",
  "rustcord-proto",
+ "rustcord-voice",
  "serde",
  "serde_json",
  "tokio",

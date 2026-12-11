@@ -19,6 +19,7 @@ rfd = "0.18"
 rustcord-client = { path = "../client" }
 rustcord-crypto = { path = "../crypto" }
 rustcord-media = { path = "../media" }
+rustcord-voice = { path = "../voice" }
 rustcord-proto = { path = "../proto" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
