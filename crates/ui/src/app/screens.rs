@@ -10,7 +10,7 @@ use rustcord_media::Clipboard;
 use rustcord_proto::{BlobId, BlobKind, ChannelId, ChannelKind, Message, NodeId, PresenceStatus};
 
 use super::{ChatApp, REPAINT_AFTER, Screen, TOAST_TTL};
-use crate::{helpers, icons, theme};
+use crate::{helpers, icons, sound, theme};
 
 impl eframe::App for ChatApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -276,6 +276,14 @@ impl ChatApp {
                         self.settings_light = self.cfg.light_theme;
                         self.settings_scale = self.cfg.ui_scale_percent;
                         self.settings_theme = self.cfg.theme.clone();
+                        self.settings_sound_ringtone =
+                            self.cfg.sound_ringtone.clone().unwrap_or_default();
+                        self.settings_sound_ringback =
+                            self.cfg.sound_ringback.clone().unwrap_or_default();
+                        self.settings_sound_accept =
+                            self.cfg.sound_accept.clone().unwrap_or_default();
+                        self.settings_sound_hangup =
+                            self.cfg.sound_hangup.clone().unwrap_or_default();
                         self.settings_input = self.cfg.audio_input.clone().unwrap_or_default();
                         self.settings_output = self.cfg.audio_output.clone().unwrap_or_default();
                         self.input_devices = rustcord_voice::input_devices();
@@ -917,11 +925,12 @@ impl ChatApp {
             Ok(true) => {
                 let firewall = client.configure_firewall();
                 match firewall {
-                    Ok(()) => self
-                        .toast_info("VPN включён, сеть Private, правила брандмауэра добавлены"),
-                    Err(err) => self.toast_error(format!(
-                        "VPN включён, но брандмауэр не настроен: {err}"
-                    )),
+                    Ok(()) => {
+                        self.toast_info("VPN включён, сеть Private, правила брандмауэра добавлены");
+                    }
+                    Err(err) => {
+                        self.toast_error(format!("VPN включён, но брандмауэр не настроен: {err}"));
+                    }
                 }
             }
             Ok(false) => self.toast_info("VPN выключен"),
@@ -1128,6 +1137,9 @@ impl ChatApp {
 
     fn start_call(&mut self, peer: NodeId) {
         self.leave_voice();
+        self.call_outgoing = true;
+        self.call_local_end = false;
+        self.play_call_sound(sound::CallSound::Ringback);
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1136,7 +1148,11 @@ impl ChatApp {
                 self.active_call = Some(snapshot.peer);
                 self.call_muted = snapshot.muted;
             }
-            Err(err) => self.toast_error(format!("Звонок: {err}")),
+            Err(err) => {
+                self.stop_sounds();
+                self.call_outgoing = false;
+                self.toast_error(format!("Звонок: {err}"));
+            }
         }
     }
 
@@ -1146,6 +1162,7 @@ impl ChatApp {
         };
         match self.run_ok(client.accept_call()) {
             Ok(()) => {
+                self.stop_sounds();
                 self.incoming_call = None;
                 self.toast_info("Звонок принят");
             }
@@ -1154,6 +1171,8 @@ impl ChatApp {
     }
 
     fn decline_call(&mut self) {
+        self.call_local_end = true;
+        self.stop_sounds();
         if let Some(client) = self.client.clone() {
             let _ = self.block_on(client.decline_call());
         }
@@ -1162,6 +1181,8 @@ impl ChatApp {
     }
 
     fn hangup_call(&mut self) {
+        self.call_local_end = true;
+        self.stop_sounds();
         if let Some(client) = self.client.clone() {
             let _ = self.block_on(client.hangup());
         }
@@ -1434,6 +1455,24 @@ impl ChatApp {
                     self.toggle_vpn();
                 }
                 ui.add_space(6.0);
+                ui.separator();
+                ui.label("Звуки звонков");
+                if sound_row(ui, "Рингтон (входящий)", &mut self.settings_sound_ringtone) {
+                    let value = self.settings_sound_ringtone.clone();
+                    self.preview_sound(sound::CallSound::Ringtone, &value);
+                }
+                if sound_row(ui, "Гудки (исходящий)", &mut self.settings_sound_ringback) {
+                    let value = self.settings_sound_ringback.clone();
+                    self.preview_sound(sound::CallSound::Ringback, &value);
+                }
+                if sound_row(ui, "Звук принятия", &mut self.settings_sound_accept) {
+                    let value = self.settings_sound_accept.clone();
+                    self.preview_sound(sound::CallSound::Accept, &value);
+                }
+                if sound_row(ui, "Звук сброса", &mut self.settings_sound_hangup) {
+                    let value = self.settings_sound_hangup.clone();
+                    self.preview_sound(sound::CallSound::Hangup, &value);
+                }
                 ui.label(egui::RichText::new("Каталог данных").color(self.theme.muted()));
                 ui.monospace(self.data_dir.display().to_string());
                 ui.add_space(6.0);
@@ -1494,6 +1533,10 @@ impl ChatApp {
         } else {
             Some(self.settings_output.clone())
         };
+        self.cfg.sound_ringtone = none_if_empty(&self.settings_sound_ringtone);
+        self.cfg.sound_ringback = none_if_empty(&self.settings_sound_ringback);
+        self.cfg.sound_accept = none_if_empty(&self.settings_sound_accept);
+        self.cfg.sound_hangup = none_if_empty(&self.settings_sound_hangup);
         match self.cfg.save(&self.data_dir) {
             Ok(()) => {
                 self.display_name = self.cfg.display_name.clone();
@@ -1600,4 +1643,45 @@ fn device_combo(ui: &mut egui::Ui, label: &str, value: &mut String, devices: &[S
                 }
             });
     });
+}
+
+fn none_if_empty(value: &str) -> Option<String> {
+    if value.trim().is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+fn sound_row(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
+    let mut preview = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let name = if value.is_empty() {
+            "по умолчанию".to_owned()
+        } else {
+            std::path::Path::new(value)
+                .file_name()
+                .map_or_else(|| value.clone(), |name| name.to_string_lossy().into_owned())
+        };
+        ui.label(
+            egui::RichText::new(name)
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+        if ui.small_button("Выбрать").clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("Аудио", &["mp3", "wav", "ogg"])
+                .pick_file()
+        {
+            path.display().to_string().clone_into(value);
+        }
+        if ui.small_button("▶").on_hover_text("Прослушать").clicked() {
+            preview = true;
+        }
+        if !value.is_empty() && ui.small_button("×").clicked() {
+            value.clear();
+        }
+    });
+    preview
 }

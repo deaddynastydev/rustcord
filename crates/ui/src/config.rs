@@ -52,6 +52,18 @@ pub struct AppConfig {
     /// Preferred speaker device name.
     #[serde(default)]
     pub audio_output: Option<String>,
+    /// Custom incoming ringtone (MP3/WAV/OGG path).
+    #[serde(default)]
+    pub sound_ringtone: Option<String>,
+    /// Custom outgoing ringback.
+    #[serde(default)]
+    pub sound_ringback: Option<String>,
+    /// Custom call-accepted sound.
+    #[serde(default)]
+    pub sound_accept: Option<String>,
+    /// Custom call-ended (glass shatter) sound.
+    #[serde(default)]
+    pub sound_hangup: Option<String>,
     /// Configured networks, in rail order.
     #[serde(default)]
     pub networks: Vec<NetworkProfile>,

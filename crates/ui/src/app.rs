@@ -23,6 +23,7 @@ use rustcord_proto::{
 
 use crate::config::{self, AppConfig, NetworkProfile};
 use crate::helpers;
+use crate::sound;
 use crate::theme;
 
 mod gif;
@@ -141,6 +142,9 @@ pub struct ChatApp {
     active_call: Option<NodeId>,
     call_muted: bool,
     call_webrtc: bool,
+    call_outgoing: bool,
+    call_local_end: bool,
+    sound: Option<sound::SoundPlayer>,
     voice_room: Option<rustcord_client::VoiceRoomSnapshot>,
     voice_muted: bool,
     new_channel_kind: rustcord_proto::ChannelKind,
@@ -160,6 +164,10 @@ pub struct ChatApp {
     input_devices: Vec<String>,
     output_devices: Vec<String>,
     settings_theme: crate::theme::ThemeConfig,
+    settings_sound_ringtone: String,
+    settings_sound_ringback: String,
+    settings_sound_accept: String,
+    settings_sound_hangup: String,
     /// `Some(draft)` while the inline new-channel field is open.
     new_channel: Option<String>,
 
@@ -245,6 +253,9 @@ impl ChatApp {
             active_call: None,
             call_muted: false,
             call_webrtc: false,
+            call_outgoing: false,
+            call_local_end: false,
+            sound: sound::SoundPlayer::new(),
             voice_room: None,
             voice_muted: false,
             new_channel_kind: rustcord_proto::ChannelKind::Text,
@@ -264,6 +275,10 @@ impl ChatApp {
             input_devices: Vec::new(),
             output_devices: Vec::new(),
             settings_theme: theme::ThemeConfig::default(),
+            settings_sound_ringtone: String::new(),
+            settings_sound_ringback: String::new(),
+            settings_sound_accept: String::new(),
+            settings_sound_hangup: String::new(),
             new_channel: None,
             toasts: Vec::new(),
             gif_open: false,
@@ -558,6 +573,31 @@ impl ChatApp {
             self.display_name = config::default_display_name();
         }
         self.cfg.display_name.clone_from(&self.display_name);
+    }
+
+    fn play_call_sound(&mut self, kind: sound::CallSound) {
+        let custom = match kind {
+            sound::CallSound::Ringtone => self.cfg.sound_ringtone.clone(),
+            sound::CallSound::Ringback => self.cfg.sound_ringback.clone(),
+            sound::CallSound::Accept => self.cfg.sound_accept.clone(),
+            sound::CallSound::Hangup => self.cfg.sound_hangup.clone(),
+        };
+        if let Some(player) = self.sound.as_ref() {
+            player.play(kind, custom.as_deref());
+        }
+    }
+
+    fn stop_sounds(&mut self) {
+        if let Some(player) = self.sound.as_ref() {
+            player.stop();
+        }
+    }
+
+    fn preview_sound(&mut self, kind: sound::CallSound, value: &str) {
+        if let Some(player) = self.sound.as_ref() {
+            let custom = if value.is_empty() { None } else { Some(value) };
+            player.preview(kind, custom);
+        }
     }
 
     /// Blocking bridge onto the private runtime; `None` when it never built.
