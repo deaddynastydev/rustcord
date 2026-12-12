@@ -20,23 +20,102 @@ fn main() {
         return;
     }
 
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let out = PathBuf::from(env::var("OUT_DIR").expect("out dir"));
-    let ico = manifest.join("../../assets/icon.ico");
+    let ico = manifest_dir.join("../../assets/icon.ico");
     let ico = ico.canonicalize().unwrap_or(ico);
     let ico_text = ico.display().to_string().replace('\\', "/");
 
-    let rc = out.join("rustcord.rc");
-    if std::fs::write(&rc, format!("1 ICON \"{ico_text}\"\n")).is_err() {
-        println!("cargo:warning=rustcord: cannot write icon resource script");
+    let version = std::fs::read_to_string(manifest_dir.join("../../VERSION")).map_or_else(
+        |_| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned()),
+        |text| text.trim().to_owned(),
+    );
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0))
+        .collect::<Vec<_>>();
+    while parts.len() < 4 {
+        parts.push(0);
+    }
+    let version_commas = format!("{},{},{},{}", parts[0], parts[1], parts[2], parts[3]);
+
+    let app_manifest = out.join("app.manifest");
+    let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="Cup-string-Cup" version="1.0.0.0"/>
+  <description>Cup-string-Cup messenger</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#;
+    let manifest_text = app_manifest.display().to_string().replace('\\', "/");
+
+    let rc = out.join("cup.rc");
+    let rc_text = format!(
+        "1 ICON \"{ico_text}\"\n\
+         1 24 \"{manifest_text}\"\n\
+         1 VERSIONINFO\n\
+         FILEVERSION {version_commas}\n\
+         PRODUCTVERSION {version_commas}\n\
+         FILEFLAGSMASK 0x3fL\n\
+         FILEFLAGS 0x0L\n\
+         FILEOS 0x40004L\n\
+         FILETYPE 0x1L\n\
+         FILESUBTYPE 0x0L\n\
+         BEGIN\n\
+           BLOCK \"StringFileInfo\"\n\
+           BEGIN\n\
+             BLOCK \"040904b0\"\n\
+             BEGIN\n\
+               VALUE \"CompanyName\", \"Cup-string-Cup\"\n\
+               VALUE \"FileDescription\", \"Cup-string-Cup messenger\"\n\
+               VALUE \"FileVersion\", \"{version}\"\n\
+               VALUE \"InternalName\", \"cup-string-cup\"\n\
+               VALUE \"OriginalFilename\", \"cup-string-cup.exe\"\n\
+               VALUE \"ProductName\", \"Cup-string-Cup\"\n\
+               VALUE \"ProductVersion\", \"{version}\"\n\
+             END\n\
+           END\n\
+           BLOCK \"VarFileInfo\"\n\
+           BEGIN\n\
+             VALUE \"Translation\", 0x409, 1200\n\
+           END\n\
+         END\n"
+    );
+    if std::fs::write(&app_manifest, manifest_xml).is_err() || std::fs::write(&rc, rc_text).is_err()
+    {
+        println!("cargo:warning=cup: cannot write resource script");
         return;
     }
 
-    let obj = out.join("rustcord_icon.o");
+    let obj = out.join("cup_icon.o");
     if embed_with_sdk(&rc, &obj) || embed_with_windres(&rc, &obj) {
         println!("cargo:rustc-link-arg={}", obj.display());
     } else {
-        println!("cargo:warning=rustcord: no resource compiler; exe icon skipped");
+        println!("cargo:warning=cup: no resource compiler; resources skipped");
     }
 }
 

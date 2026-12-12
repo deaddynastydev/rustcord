@@ -917,12 +917,11 @@ impl ChatApp {
             Ok(true) => {
                 let firewall = client.configure_firewall();
                 match firewall {
-                    Ok(()) => {
-                        self.toast_info("VPN включён, сеть Private, правила брандмауэра добавлены")
-                    }
-                    Err(err) => {
-                        self.toast_error(format!("VPN включён, но брандмауэр не настроен: {err}"))
-                    }
+                    Ok(()) => self
+                        .toast_info("VPN включён, сеть Private, правила брандмауэра добавлены"),
+                    Err(err) => self.toast_error(format!(
+                        "VPN включён, но брандмауэр не настроен: {err}"
+                    )),
                 }
             }
             Ok(false) => self.toast_info("VPN выключен"),
