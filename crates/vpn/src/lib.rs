@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod firewall;
 pub mod route;
 
 use std::net::Ipv4Addr;
@@ -29,6 +30,9 @@ pub enum VpnError {
     /// The device could not be created (usually missing rights or wintun.dll).
     #[error("cannot open TUN device: {0}")]
     Open(String),
+    /// Firewall integration requires administrator rights.
+    #[error("administrator rights required: {0}")]
+    Elevation(String),
     /// Reading or writing the interface failed.
     #[error("TUN I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -53,7 +57,7 @@ pub struct VpnConfig {
 impl Default for VpnConfig {
     fn default() -> Self {
         Self {
-            name: "Rustcord".to_owned(),
+            name: "Cup-string-Cup".to_owned(),
             address: Ipv4Addr::new(10, 144, 0, 2),
             netmask: Ipv4Addr::new(255, 255, 0, 0),
             mtu: 1400,

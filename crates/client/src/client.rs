@@ -534,7 +534,39 @@ impl Client {
             writer,
             reader_task,
         });
+        drop(guard);
+        #[cfg(windows)]
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                match vpn::firewall::ensure_firewall(&exe) {
+                    Ok(report) => tracing::info!(
+                        applied = report.applied,
+                        failed = report.failed.len(),
+                        private_network = report.private_network,
+                        "firewall configured"
+                    ),
+                    Err(err) => tracing::warn!(%err, "firewall setup failed"),
+                }
+            }
+        }
         tracing::info!(%address, "VPN tunnel enabled");
+        Ok(())
+    }
+
+    /// Applies Windows firewall rules for the app, UDP 47811 and the virtual
+    /// subnet, and marks the adapter's network profile as Private.
+    ///
+    /// # Errors
+    /// Fails without administrator rights.
+    pub fn configure_firewall(&self) -> Result<(), ClientError> {
+        #[cfg(windows)]
+        {
+            let exe =
+                std::env::current_exe().map_err(|err| ClientError::Config(err.to_string()))?;
+            vpn::firewall::ensure_firewall(&exe)
+                .map_err(|err| ClientError::Vpn(err.to_string()))?;
+            let _ = vpn::firewall::set_network_private("Cup-string-Cup");
+        }
         Ok(())
     }
 

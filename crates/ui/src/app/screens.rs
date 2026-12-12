@@ -914,7 +914,17 @@ impl ChatApp {
             }
         });
         match outcome {
-            Ok(true) => self.toast_info("VPN включён: узел доступен по 10.144.x.y"),
+            Ok(true) => {
+                let firewall = client.configure_firewall();
+                match firewall {
+                    Ok(()) => {
+                        self.toast_info("VPN включён, сеть Private, правила брандмауэра добавлены")
+                    }
+                    Err(err) => {
+                        self.toast_error(format!("VPN включён, но брандмауэр не настроен: {err}"))
+                    }
+                }
+            }
             Ok(false) => self.toast_info("VPN выключен"),
             Err(err) => self.toast_error(format!("VPN: {err} (нужны права администратора)")),
         }
@@ -1412,6 +1422,19 @@ impl ChatApp {
                     self.input_devices = rustcord_voice::input_devices();
                     self.output_devices = rustcord_voice::output_devices();
                 }
+                ui.separator();
+                ui.label("Сеть и брандмауэр");
+                ui.label(
+                    egui::RichText::new(
+                        "Виртуальный адаптер Cup-string-Cup и правила Windows Firewall: приложение, UDP 47811, подсеть 10.144.0.0/16, ICMP. Нужен запуск от администратора.",
+                    )
+                    .small()
+                    .color(self.theme.muted()),
+                );
+                if ui.button("Включить VPN и настроить брандмауэр").clicked() {
+                    self.toggle_vpn();
+                }
+                ui.add_space(6.0);
                 ui.label(egui::RichText::new("Каталог данных").color(self.theme.muted()));
                 ui.monospace(self.data_dir.display().to_string());
                 ui.add_space(6.0);
