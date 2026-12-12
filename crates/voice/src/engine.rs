@@ -207,6 +207,12 @@ impl AudioEngine {
         self.mix(&ulaw::decode(payload));
     }
 
+    /// Samples still waiting in the playback buffer.
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        self.playback.lock().map_or(0, |buffer| buffer.len())
+    }
+
     /// Whether the microphone is muted.
     #[must_use]
     pub fn muted(&self) -> bool {

@@ -1,0 +1,17 @@
+[package]
+name = "cup-installer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Per-user Windows installer for Cup-string-Cup"
+build = "build.rs"
+autobins = false
+
+[[bin]]
+name = "cup-string-cup-setup"
+path = "src/main.rs"
+
+[lints]
+workspace = true

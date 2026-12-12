@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -201,6 +201,8 @@ pub(crate) struct ActiveCall {
     slot: Arc<Mutex<Option<tokio::sync::mpsc::Sender<Vec<i16>>>>>,
     /// True while WebRTC audio is flowing; overlay audio is suppressed.
     webrtc_active: Arc<AtomicBool>,
+    /// Monotonic millis of the last WebRTC audio frame (0 = none yet).
+    last_webrtc_audio: Arc<AtomicU64>,
     webrtc: Option<WebRtcHandle>,
     pending_webrtc: Option<WebRtcSession>,
 }
@@ -599,6 +601,7 @@ impl Client {
             decoder: VoiceDecoder::default(),
             slot: Arc::new(Mutex::new(None)),
             webrtc_active: Arc::new(AtomicBool::new(false)),
+            last_webrtc_audio: Arc::new(AtomicU64::new(0)),
             webrtc: None,
             pending_webrtc: None,
         });
@@ -788,6 +791,8 @@ impl Client {
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let encoder = Arc::new(Mutex::new(VoiceEncoder::new(VoiceCodec::Pcm256)));
         let capture_encoder = Arc::clone(&encoder);
+        let mic_peak = Arc::new(AtomicU32::new(0));
+        let callback_peak = Arc::clone(&mic_peak);
         let audio = AudioEngine::start_with(
             self.inner
                 .audio
@@ -795,6 +800,12 @@ impl Client {
                 .map(|config| config.clone())
                 .unwrap_or_default(),
             move |pcm| {
+                let peak = pcm
+                    .iter()
+                    .map(|sample| u32::from(sample.unsigned_abs()))
+                    .max()
+                    .unwrap_or(0);
+                callback_peak.fetch_max(peak, Ordering::Relaxed);
                 if let Ok(mut encoder) = capture_encoder.lock() {
                     let payload = encoder.encode(&pcm);
                     let _ = frame_tx.send(payload);
@@ -802,6 +813,7 @@ impl Client {
             },
         )
         .map_err(|err| ClientError::Audio(err.to_string()))?;
+        tracing::info!("voice room audio started");
 
         let peers = Arc::new(Mutex::new(HashSet::new()));
         let send_peers = Arc::clone(&peers);
@@ -809,6 +821,10 @@ impl Client {
         let send_task = tokio::spawn(async move {
             let mut seq = 0u32;
             while let Some(payload) = frame_rx.recv().await {
+                if seq.is_multiple_of(250) {
+                    let peak = mic_peak.swap(0, Ordering::Relaxed);
+                    tracing::info!(frames = seq, peak, "voice room microphone level");
+                }
                 let targets: Vec<NodeId> = send_peers
                     .lock()
                     .map(|peers| peers.iter().copied().collect())
@@ -1471,10 +1487,13 @@ fn launch_webrtc(
     engine: Arc<AudioEngine>,
     slot: AudioSlot,
     active: Arc<AtomicBool>,
+    last_audio: Arc<AtomicU64>,
 ) -> WebRtcHandle {
     let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<WebRtcEvent>(64);
     let session_task = tokio::spawn(session.run(audio_rx, event_tx));
+    let watchdog_active = Arc::clone(&active);
+    let watchdog_last = Arc::clone(&last_audio);
     let forward = tokio::spawn(async move {
         while let Some(event) = event_rx.recv().await {
             match event {
@@ -1483,9 +1502,12 @@ fn launch_webrtc(
                         *slot = Some(audio_tx.clone());
                     }
                     active.store(true, Ordering::Relaxed);
-                    tracing::info!("WebRTC audio connected");
+                    tracing::info!("WebRTC transport connected");
                 }
-                WebRtcEvent::Audio(pcm) => engine.mix(&pcm),
+                WebRtcEvent::Audio(pcm) => {
+                    last_audio.store(monotonic_ms(), Ordering::Relaxed);
+                    engine.mix(&pcm);
+                }
                 WebRtcEvent::Disconnected => {
                     if let Ok(mut slot) = slot.lock() {
                         *slot = None;
@@ -1496,9 +1518,35 @@ fn launch_webrtc(
             }
         }
     });
+    // A connected ICE/DTLS pair that never delivers media must not silence the
+    // call: fall back to the encrypted overlay after two seconds of silence.
+    let watchdog = {
+        let active = watchdog_active;
+        let last_audio = watchdog_last;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                if !active.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let last = last_audio.load(Ordering::Relaxed);
+                if last == 0 || monotonic_ms().saturating_sub(last) > 2_000 {
+                    active.store(false, Ordering::Relaxed);
+                    tracing::warn!("WebRTC silent; overlay audio takes over");
+                }
+            }
+        })
+    };
     WebRtcHandle {
-        tasks: vec![session_task, forward],
+        tasks: vec![session_task, forward, watchdog],
     }
+}
+
+/// Monotonic milliseconds since process start.
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn webrtc_bind() -> SocketAddr {
@@ -1515,6 +1563,8 @@ fn start_audio(
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let slot: AudioSlot = Arc::new(Mutex::new(None));
     let callback_slot = Arc::clone(&slot);
+    let mic_peak = Arc::new(AtomicU32::new(0));
+    let callback_peak = Arc::clone(&mic_peak);
     let mut encoder = VoiceEncoder::new(VoiceCodec::Pcm256);
     let engine = AudioEngine::start_with(
         inner
@@ -1523,6 +1573,12 @@ fn start_audio(
             .map(|config| config.clone())
             .unwrap_or_default(),
         move |pcm| {
+            let peak = pcm
+                .iter()
+                .map(|sample| u32::from(sample.unsigned_abs()))
+                .max()
+                .unwrap_or(0);
+            callback_peak.fetch_max(peak, Ordering::Relaxed);
             if let Some(tx) = callback_slot.lock().ok().and_then(|slot| slot.clone()) {
                 let _ = tx.try_send(pcm);
             } else {
@@ -1536,6 +1592,7 @@ fn start_audio(
     let overlay = inner.overlay.clone();
     let task = tokio::spawn(async move {
         let mut seq = 0u32;
+        let mut warned = false;
         while let Some(payload) = frame_rx.recv().await {
             if overlay
                 .send(
@@ -1552,6 +1609,16 @@ fn start_audio(
                 break;
             }
             seq = seq.wrapping_add(1);
+            if seq.is_multiple_of(250) {
+                let peak = mic_peak.swap(0, Ordering::Relaxed);
+                tracing::info!(frames = seq, peak, "call microphone level");
+                if !warned && peak < 20 {
+                    warned = true;
+                    tracing::warn!(
+                        "microphone captures silence: check Windows privacy, mute button and input level"
+                    );
+                }
+            }
         }
     });
     Ok((Arc::new(engine), task, slot))
@@ -1594,6 +1661,7 @@ async fn handle_call_signal(
                 decoder: VoiceDecoder::default(),
                 slot: Arc::new(Mutex::new(None)),
                 webrtc_active: Arc::new(AtomicBool::new(false)),
+                last_webrtc_audio: Arc::new(AtomicU64::new(0)),
                 webrtc: None,
                 pending_webrtc: None,
             });
@@ -1664,7 +1732,8 @@ async fn handle_call_signal(
                 if let Some(engine) = call.audio.clone() {
                     let slot = Arc::clone(&call.slot);
                     let active = Arc::clone(&call.webrtc_active);
-                    call.webrtc = Some(launch_webrtc(webrtc, engine, slot, active));
+                    let last_audio = Arc::clone(&call.last_webrtc_audio);
+                    call.webrtc = Some(launch_webrtc(webrtc, engine, slot, active, last_audio));
                 }
             }
         }
@@ -1678,7 +1747,8 @@ async fn handle_call_signal(
             {
                 let slot = Arc::clone(&call.slot);
                 let active = Arc::clone(&call.webrtc_active);
-                call.webrtc = Some(launch_webrtc(webrtc, engine, slot, active));
+                let last_audio = Arc::clone(&call.last_webrtc_audio);
+                call.webrtc = Some(launch_webrtc(webrtc, engine, slot, active, last_audio));
             }
         }
         CallSignal::Decline | CallSignal::Hangup | CallSignal::Busy => {
@@ -1952,7 +2022,13 @@ async fn handle_frame(inner: &Inner, from: NodeId, frame: Frame) -> Result<(), C
                     && call.status == CallStatus::Active
                     && call.peer == from
                     && call.session == session
-                    && !call.webrtc_active.load(Ordering::Relaxed)
+                    && {
+                        // Keep overlay audio flowing until WebRTC really
+                        // delivers media (a connected-but-silent session must
+                        // not mute the call).
+                        let last = call.last_webrtc_audio.load(Ordering::Relaxed);
+                        last == 0 || monotonic_ms().saturating_sub(last) > 400
+                    }
                 {
                     let samples = call.decoder.decode(&payload);
                     if let Some(audio) = &call.audio {

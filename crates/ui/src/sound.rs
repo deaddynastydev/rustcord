@@ -102,6 +102,16 @@ impl SoundPlayer {
         }
     }
 
+    /// Plays a generated sine tone (speaker check, independent of the mic).
+    pub fn tone(&self, frequency: f32, millis: u64) {
+        if let Some(commands) = self.commands.as_ref() {
+            let _ = commands.send(Command::Play {
+                bytes: defaults::tone(frequency, millis),
+                looped: false,
+            });
+        }
+    }
+
     /// Stops whatever is playing.
     pub fn stop(&self) {
         if let Some(commands) = self.commands.as_ref() {

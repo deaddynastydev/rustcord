@@ -128,6 +128,26 @@ pub fn hangup_shatter() -> Vec<u8> {
     encode_wav(&samples)
 }
 
+/// Straight sine test tone for the speaker check.
+#[must_use]
+pub fn tone(frequency: f32, millis: u64) -> Vec<u8> {
+    let length = ((RATE * millis as f32) / 1000.0) as usize;
+    let fade = (RATE * 0.02) as usize;
+    let mut samples = vec![0.0f32; length];
+    for (index, sample) in samples.iter_mut().enumerate() {
+        let t = index as f32 / RATE;
+        let envelope = if index < fade {
+            index as f32 / fade as f32
+        } else if index + fade > length {
+            (length.saturating_sub(index)) as f32 / fade as f32
+        } else {
+            1.0
+        };
+        *sample = (t * std::f32::consts::TAU * frequency).sin() * envelope * 0.35;
+    }
+    encode_wav(&samples)
+}
+
 fn encode_wav(samples: &[f32]) -> Vec<u8> {
     let rate = 44_100u32;
     let data_len = (samples.len() * 2) as u32;

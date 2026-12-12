@@ -168,6 +168,9 @@ pub struct ChatApp {
     settings_sound_ringback: String,
     settings_sound_accept: String,
     settings_sound_hangup: String,
+    /// Live microphone/speaker check, only while the settings window is open.
+    tester: Option<crate::tester::AudioTester>,
+    tester_error: Option<String>,
     /// `Some(draft)` while the inline new-channel field is open.
     new_channel: Option<String>,
 
@@ -279,6 +282,8 @@ impl ChatApp {
             settings_sound_ringback: String::new(),
             settings_sound_accept: String::new(),
             settings_sound_hangup: String::new(),
+            tester: None,
+            tester_error: None,
             new_channel: None,
             toasts: Vec::new(),
             gif_open: false,
@@ -600,6 +605,65 @@ impl ChatApp {
         }
     }
 
+    /// Fills the settings form from the config and shows the window.
+    fn open_settings(&mut self) {
+        self.settings_name.clone_from(&self.cfg.display_name);
+        self.settings_tenor = self.cfg.tenor_key.clone().unwrap_or_default();
+        self.settings_light = self.cfg.light_theme;
+        self.settings_scale = self.cfg.ui_scale_percent;
+        self.settings_theme = self.cfg.theme.clone();
+        self.settings_sound_ringtone = self.cfg.sound_ringtone.clone().unwrap_or_default();
+        self.settings_sound_ringback = self.cfg.sound_ringback.clone().unwrap_or_default();
+        self.settings_sound_accept = self.cfg.sound_accept.clone().unwrap_or_default();
+        self.settings_sound_hangup = self.cfg.sound_hangup.clone().unwrap_or_default();
+        self.settings_input = self.cfg.audio_input.clone().unwrap_or_default();
+        self.settings_output = self.cfg.audio_output.clone().unwrap_or_default();
+        self.input_devices = rustcord_voice::input_devices();
+        self.output_devices = rustcord_voice::output_devices();
+        self.tester_error = None;
+        self.show_settings = true;
+        // Start the meter right away unless the microphone is busy with a call.
+        if self.active_call.is_none() && self.incoming_call.is_none() && self.voice_room.is_none() {
+            self.start_tester();
+        }
+    }
+
+    /// Opens the microphone/speaker check with the currently selected devices.
+    fn start_tester(&mut self) {
+        self.tester = None;
+        self.tester_error = None;
+        let config = rustcord_voice::engine::AudioConfig {
+            input: if self.settings_input.is_empty() {
+                None
+            } else {
+                Some(self.settings_input.clone())
+            },
+            output: if self.settings_output.is_empty() {
+                None
+            } else {
+                Some(self.settings_output.clone())
+            },
+        };
+        match crate::tester::AudioTester::start(config) {
+            Ok(tester) => self.tester = Some(tester),
+            Err(err) => {
+                self.tester_error = Some(err.clone());
+                self.toast_error(format!("Проверка звука: {err}"));
+            }
+        }
+    }
+
+    fn stop_tester(&mut self) {
+        self.tester = None;
+    }
+
+    /// Plays a tone through the call-sound output (rodio).
+    fn test_ringtone_output(&mut self) {
+        if let Some(player) = self.sound.as_ref() {
+            player.tone(660.0, 700);
+        }
+    }
+
     /// Blocking bridge onto the private runtime; `None` when it never built.
     fn block_on<F: Future>(&self, future: F) -> Option<F::Output> {
         self.runtime
@@ -658,16 +722,25 @@ impl ChatApp {
             ClientEvent::Typing { .. } => {}
             ClientEvent::IncomingCall { peer } => {
                 self.incoming_call = Some(peer);
+                self.play_call_sound(sound::CallSound::Ringtone);
                 let name = self.display_name_for(peer);
                 self.toast_info(format!("Входящий звонок: {name}"));
             }
             ClientEvent::CallActive { peer } => {
+                self.stop_sounds();
+                self.play_call_sound(sound::CallSound::Accept);
                 self.incoming_call = None;
                 self.active_call = Some(peer);
                 self.call_muted = false;
                 self.toast_info("Звонок начат");
             }
             ClientEvent::CallEnded { peer } => {
+                self.stop_sounds();
+                if self.call_outgoing && !self.call_local_end {
+                    self.play_call_sound(sound::CallSound::Hangup);
+                }
+                self.call_outgoing = false;
+                self.call_local_end = false;
                 if self.incoming_call == Some(peer) || self.active_call == Some(peer) {
                     self.incoming_call = None;
                     self.active_call = None;

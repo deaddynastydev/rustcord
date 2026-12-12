@@ -1,72 +1,84 @@
-//! Two WebRTC sessions on loopback: ICE, DTLS, SRTP and PCMU audio.
+//! End-to-end loopback: caller sends a tone, the callee must receive audio.
+//!
+//! This exercises SDP exchange, ICE, DTLS, SRTP and PCMU both ways without any
+//! real audio devices.
 
-#![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-
-use std::f32::consts::PI;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use rustcord_webrtc::{WebRtcEvent, WebRtcSession};
 use tokio::sync::mpsc;
 
-fn pcm_frame(freq: f32) -> Vec<i16> {
+fn bind() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+fn tone() -> Vec<i16> {
+    let mut phase = 0.0_f64;
     (0..320)
-        .map(|index| {
-            let value = (index as f32 * freq * 2.0 * PI / 16_000.0).sin();
-            (value * 8_000.0) as i16
+        .map(|_| {
+            phase += std::f64::consts::TAU * 440.0 / 16_000.0;
+            sample(phase)
         })
         .collect()
 }
 
-async fn wait_connected(events: &mut mpsc::Receiver<WebRtcEvent>) {
-    loop {
-        match tokio::time::timeout(Duration::from_secs(10), events.recv()).await {
-            Ok(Some(WebRtcEvent::Connected)) => return,
-            Ok(Some(_)) => {}
-            Ok(None) => panic!("event channel closed before connect"),
-            Err(err) => panic!("WebRTC did not connect in 10 s: {err}"),
-        }
-    }
+#[allow(clippy::cast_possible_truncation)]
+fn sample(phase: f64) -> i16 {
+    (phase.sin() * 6_000.0) as i16
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn webrtc_loopback_audio() {
-    let bind: std::net::SocketAddr = "127.0.0.1:0".parse().expect("addr");
-    let (mut dialer, offer) = WebRtcSession::caller(bind).await.expect("dialer");
-    let mut answerer = WebRtcSession::callee(bind).await.expect("answerer");
-    let answer = answerer.accept_offer(&offer).expect("answer");
-    dialer.accept_answer(&answer).expect("accept answer");
+#[tokio::test]
+async fn tone_travels_over_webrtc() {
+    let (mut offerer, offer) = WebRtcSession::caller(bind()).await.expect("caller");
+    let mut answerer = WebRtcSession::callee(bind()).await.expect("callee");
+    let answer = answerer.accept_offer(&offer).expect("offer");
+    offerer.accept_answer(&answer).expect("answer");
 
-    let (voice_out, voice_in) = mpsc::channel(128);
-    let (_peer_voice_out, peer_voice_in) = mpsc::channel(128);
-    let (dialer_events_out, mut dialer_events_in) = mpsc::channel(128);
-    let (answerer_events_out, mut answerer_events_in) = mpsc::channel(128);
+    let (mic_tx, mic_rx) = mpsc::channel::<Vec<i16>>(32);
+    let (_idle_tx, idle_rx) = mpsc::channel::<Vec<i16>>(32);
+    let (offer_ev_tx, _offer_ev) = mpsc::channel(64);
+    let (answer_ev_tx, mut answer_ev) = mpsc::channel(64);
 
-    let dialer_task = tokio::spawn(dialer.run(voice_in, dialer_events_out));
-    let answerer_task = tokio::spawn(answerer.run(peer_voice_in, answerer_events_out));
+    let offer_task = tokio::spawn(offerer.run(mic_rx, offer_ev_tx));
+    let answer_task = tokio::spawn(answerer.run(idle_rx, answer_ev_tx));
 
-    wait_connected(&mut dialer_events_in).await;
-    wait_connected(&mut answerer_events_in).await;
+    let feeder = tokio::spawn(async move {
+        for _ in 0..150 {
+            let _ = mic_tx.send(tone()).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
 
-    // ~1 s of 440 Hz PCM at 16 kHz, in 20 ms frames.
-    for _ in 0..50 {
-        voice_out.send(pcm_frame(440.0)).await.expect("send audio");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    let mut received = 0usize;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut connected = false;
+    let mut frames = 0usize;
+    let mut peak = 0i16;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(WebRtcEvent::Audio(pcm))) =
-            tokio::time::timeout(Duration::from_millis(500), answerer_events_in.recv()).await
-        {
-            received += pcm.len();
-            if received > 1_000 {
-                break;
+        let received = tokio::time::timeout(Duration::from_millis(500), answer_ev.recv()).await;
+        let Ok(Some(event)) = received else {
+            continue;
+        };
+        match event {
+            WebRtcEvent::Connected => connected = true,
+            WebRtcEvent::Audio(pcm) => {
+                frames += 1;
+                for sample in &pcm {
+                    peak = peak.max(i16::try_from(sample.unsigned_abs()).unwrap_or(i16::MAX));
+                }
+                if frames > 10 && peak > 100 {
+                    break;
+                }
             }
+            WebRtcEvent::Disconnected => break,
         }
     }
-    assert!(received > 0, "no audio received over WebRTC");
 
-    dialer_task.abort();
-    answerer_task.abort();
+    feeder.abort();
+    offer_task.abort();
+    answer_task.abort();
+
+    assert!(connected, "ICE/DTLS never connected");
+    assert!(frames > 0, "no RTP audio received");
+    assert!(peak > 100, "received audio is silent (peak {peak})");
 }

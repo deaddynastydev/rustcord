@@ -1349,6 +1349,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cup-installer"
+version = "0.1.0"
+
+[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

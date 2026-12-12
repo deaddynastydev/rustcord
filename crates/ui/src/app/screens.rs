@@ -23,6 +23,14 @@ impl eframe::App for ChatApp {
                 .request_repaint_after(std::time::Duration::from_millis(16));
             return;
         }
+        if matches!(self.screen, Screen::Chat)
+            && !self.show_settings
+            && ui
+                .ctx()
+                .input(|input| input.modifiers.command && input.key_pressed(egui::Key::Comma))
+        {
+            self.open_settings();
+        }
         self.handle_dropped_files(ui.ctx());
         self.poll_gif(ui.ctx());
         self.poll_screen(ui.ctx());
@@ -271,24 +279,7 @@ impl ChatApp {
                         .on_hover_text("Настройки")
                         .clicked()
                     {
-                        self.settings_name.clone_from(&self.cfg.display_name);
-                        self.settings_tenor = self.cfg.tenor_key.clone().unwrap_or_default();
-                        self.settings_light = self.cfg.light_theme;
-                        self.settings_scale = self.cfg.ui_scale_percent;
-                        self.settings_theme = self.cfg.theme.clone();
-                        self.settings_sound_ringtone =
-                            self.cfg.sound_ringtone.clone().unwrap_or_default();
-                        self.settings_sound_ringback =
-                            self.cfg.sound_ringback.clone().unwrap_or_default();
-                        self.settings_sound_accept =
-                            self.cfg.sound_accept.clone().unwrap_or_default();
-                        self.settings_sound_hangup =
-                            self.cfg.sound_hangup.clone().unwrap_or_default();
-                        self.settings_input = self.cfg.audio_input.clone().unwrap_or_default();
-                        self.settings_output = self.cfg.audio_output.clone().unwrap_or_default();
-                        self.input_devices = rustcord_voice::input_devices();
-                        self.output_devices = rustcord_voice::output_devices();
-                        self.show_settings = true;
+                        self.open_settings();
                     }
                 });
             });
@@ -1370,10 +1361,11 @@ impl ChatApp {
         egui::Window::new("Настройки")
             .open(&mut open)
             .resizable(true)
-            .default_width(440.0)
+            .default_width(520.0)
+            .default_height(760.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(640.0)
+                    .max_height(700.0)
                     .show(ui, |ui| {
                 ui.label("Отображаемое имя");
                 ui.add_sized(
@@ -1442,6 +1434,68 @@ impl ChatApp {
                     self.input_devices = rustcord_voice::input_devices();
                     self.output_devices = rustcord_voice::output_devices();
                 }
+                ui.add_space(4.0);
+                ui.label("Проверка звука");
+                ui.horizontal(|ui| {
+                    if self.tester.is_some() {
+                        if ui.button("Остановить проверку").clicked() {
+                            self.stop_tester();
+                        }
+                    } else if ui.button("Проверить микрофон").clicked() {
+                        self.start_tester();
+                    }
+                    if self.tester.is_none()
+                        && (self.active_call.is_some()
+                            || self.incoming_call.is_some()
+                            || self.voice_room.is_some())
+                    {
+                        ui.label(
+                            egui::RichText::new("идёт звонок — проверка недоступна")
+                                .small()
+                                .color(self.theme.muted()),
+                        );
+                    }
+                    if ui
+                        .button("Тон в звонки")
+                        .on_hover_text("Динамики тем же выходом, что и звуки звонков")
+                        .clicked()
+                    {
+                        self.test_ringtone_output();
+                    }
+                    if self.tester.is_some()
+                        && ui.button("Тон в голос").clicked()
+                        && let Some(tester) = self.tester.as_ref()
+                    {
+                        tester.tone(520.0, 900);
+                    }
+                });
+                if let Some(err) = self.tester_error.clone() {
+                    ui.label(egui::RichText::new(err).small().color(self.theme.danger()));
+                }
+                if let Some(tester) = self.tester.as_mut() {
+                    let level = tester.level().clamp(0.0, 1.0);
+                    let frames = tester.frames();
+                    ui.add(
+                        egui::ProgressBar::new(level)
+                            .desired_width(300.0)
+                            .text(format!("{:.0}%", level * 100.0)),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("кадров микрофона: {frames}"))
+                            .small()
+                            .color(self.theme.muted()),
+                    );
+                    if frames > 50 && level < 0.01 {
+                        ui.label(
+                            egui::RichText::new(
+                                "Микрофон молчит. Проверьте Windows → Параметры → Конфиденциальность → Микрофон, кнопку Mute на микрофоне и уровень в микшере.",
+                            )
+                            .small()
+                            .color(self.theme.danger()),
+                        );
+                    }
+                    ui.ctx().request_repaint();
+                }
                 ui.separator();
                 ui.label("Сеть и брандмауэр");
                 ui.label(
@@ -1509,6 +1563,10 @@ impl ChatApp {
                     });
             });
         self.show_settings = open;
+        if !open {
+            self.tester = None;
+            self.tester_error = None;
+        }
     }
 
     /// Persists the settings modal into the config file and applies the theme.
