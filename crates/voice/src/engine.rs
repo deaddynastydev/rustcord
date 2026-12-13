@@ -1,17 +1,17 @@
 //! Microphone capture and speaker playback (cpal), with device selection.
 //!
 //! Capture is resampled to 16 kHz mono and delivered as 320-sample PCM frames
-//! every 20 ms. Playback mixes all incoming peers at 16 kHz, pre-buffers
-//! 120 ms to absorb network jitter, and upsamples to the device rate.
+//! every 20 ms. Playback mixes every peer through its own jitter buffer (see
+//! [`crate::playback`]) and upsamples to the device rate.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
 use crate::codec::FRAME_SAMPLES;
+use crate::playback::Mixer;
 use crate::ulaw;
 
 /// Preferred audio devices; empty means the OS default.
@@ -88,7 +88,7 @@ pub fn output_devices() -> Vec<String> {
 pub struct AudioEngine {
     stop: std::sync::mpsc::Sender<()>,
     muted: Arc<AtomicBool>,
-    playback: Arc<Mutex<VecDeque<i32>>>,
+    mixer: Arc<Mutex<Mixer>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -116,16 +116,15 @@ impl AudioEngine {
     {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let muted = Arc::new(AtomicBool::new(false));
-        let playback = Arc::new(Mutex::new(VecDeque::<i32>::new()));
+        let mixer = Arc::new(Mutex::new(Mixer::default()));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
 
         let thread_muted = Arc::clone(&muted);
-        let thread_playback = Arc::clone(&playback);
+        let thread_mixer = Arc::clone(&mixer);
         let thread = std::thread::Builder::new()
             .name("cup-audio".to_owned())
             .spawn(move || {
-                let streams = match run_streams(&config, &thread_muted, &thread_playback, on_frame)
-                {
+                let streams = match run_streams(&config, &thread_muted, &thread_mixer, on_frame) {
                     Ok(streams) => streams,
                     Err(err) => {
                         let _ = ready_tx.send(Err(err));
@@ -144,7 +143,7 @@ impl AudioEngine {
             Ok(Ok(())) => Ok(Self {
                 stop: stop_tx,
                 muted,
-                playback,
+                mixer,
                 thread: Some(thread),
             }),
             Ok(Err(err)) => Err(err),
@@ -176,24 +175,34 @@ impl AudioEngine {
         Err(VoiceError::Unsupported)
     }
 
-    /// Mixes received 16 kHz PCM into the playback buffer.
+    /// Queues 16 kHz PCM from the local monitor (call audio, test tone).
     pub fn mix(&self, samples: &[i16]) {
-        let Ok(mut buffer) = self.playback.lock() else {
-            return;
-        };
-        let max = 4_800usize; // 300 ms at 16 kHz
-        let len = buffer.len();
-        if len > max {
-            buffer.drain(..len - max);
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.push_local(samples, Instant::now());
         }
-        for (index, sample) in samples.iter().enumerate() {
-            let value = i32::from(*sample);
-            if index < buffer.len() {
-                let current = buffer[index];
-                buffer[index] = (current + value).clamp(-32768, 32767);
-            } else {
-                buffer.push_back(value);
-            }
+    }
+
+    /// Queues 16 kHz PCM received from `peer`.
+    ///
+    /// Each peer has its own jitter buffer, so a slow sender cannot starve or
+    /// shift the others.
+    pub fn mix_from(&self, peer: u64, samples: &[i16]) {
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.push_peer(peer, samples, Instant::now());
+        }
+    }
+
+    /// Drops the buffer of a peer that left the room.
+    pub fn drop_peer(&self, peer: u64) {
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.remove_peer(peer);
+        }
+    }
+
+    /// Drops every remote peer buffer.
+    pub fn drop_all_peers(&self) {
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.clear_peers();
         }
     }
 
@@ -207,10 +216,16 @@ impl AudioEngine {
         self.mix(&ulaw::decode(payload));
     }
 
-    /// Samples still waiting in the playback buffer.
+    /// Samples still waiting in the local playback buffer.
     #[must_use]
     pub fn queued(&self) -> usize {
-        self.playback.lock().map_or(0, |buffer| buffer.len())
+        self.mixer.lock().map_or(0, |mixer| mixer.local_len())
+    }
+
+    /// Remote peers currently mixed.
+    #[must_use]
+    pub fn peer_sources(&self) -> usize {
+        self.mixer.lock().map_or(0, |mixer| mixer.peer_count())
     }
 
     /// Whether the microphone is muted.
@@ -238,7 +253,7 @@ impl Drop for AudioEngine {
 fn run_streams<F>(
     config: &AudioConfig,
     muted: &Arc<AtomicBool>,
-    playback: &Arc<Mutex<VecDeque<i32>>>,
+    mixer: &Arc<Mutex<Mixer>>,
     mut on_frame: F,
 ) -> Result<(cpal::Stream, cpal::Stream)>
 where
@@ -300,37 +315,23 @@ where
     let out_rate = output_cfg.sample_rate();
     let out_channels = usize::from(output_cfg.channels());
     let output_stream_cfg: cpal::StreamConfig = output_cfg.into();
-    let playback_buffer = Arc::clone(playback);
+    let output_mixer = Arc::clone(mixer);
     let mut position = 0.0f64;
     let mut current = 0.0f32;
-    let mut started = false;
     let step = 16_000.0 / f64::from(out_rate);
     let output_stream = output
         .build_output_stream(
             output_stream_cfg,
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                let Ok(mut buffer) = playback_buffer.lock() else {
+                let Ok(mut mixer) = output_mixer.lock() else {
                     return;
                 };
+                let now = Instant::now();
                 for frame in data.chunks_mut(out_channels.max(1)) {
-                    if !started {
-                        // Pre-buffer 120 ms so network jitter does not starve
-                        // the speaker with gaps.
-                        if buffer.len() >= 1_920 {
-                            started = true;
-                        } else {
-                            for sample in frame {
-                                *sample = 0.0;
-                            }
-                            continue;
-                        }
-                    }
                     position += step;
                     if position >= 1.0 {
                         position -= 1.0;
-                        current = buffer
-                            .pop_front()
-                            .map_or(current * 0.97, |sample| sample as f32 / 32768.0);
+                        current = f32::from(mixer.next(now)) / 32_768.0;
                     }
                     for sample in frame {
                         *sample = current;

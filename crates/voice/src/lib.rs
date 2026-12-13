@@ -13,6 +13,7 @@
 pub mod adpcm;
 pub mod codec;
 pub mod engine;
+pub mod playback;
 pub mod ulaw;
 
 pub use adpcm::AdpcmState;

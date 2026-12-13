@@ -11,7 +11,10 @@ description = "WebRTC audio (str0m): host ICE, DTLS/SRTP, PCMU"
 workspace = true
 
 [dependencies]
+hmac = { version = "0.13.0", default-features = false }
+md-5 = { version = "0.11.0", default-features = false }
 rustcord-voice = { path = "../voice" }
+sha1 = { version = "0.11.0", default-features = false }
 thiserror = "2"
 tokio = { version = "1", features = ["net", "sync", "time", "macros", "rt", "rt-multi-thread"] }
 tracing = "0.1"

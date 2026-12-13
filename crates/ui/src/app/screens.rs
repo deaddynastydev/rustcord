@@ -1527,6 +1527,46 @@ impl ChatApp {
                     let value = self.settings_sound_hangup.clone();
                     self.preview_sound(sound::CallSound::Hangup, &value);
                 }
+                ui.separator();
+                ui.label("Звонки: STUN / TURN");
+                ui.label(
+                    egui::RichText::new(
+                        "STUN помогает пройти NAT, TURN — запасной релей, если прямое соединение не устанавливается. Пустое поле TURN отключает релей.",
+                    )
+                    .small()
+                    .color(self.theme.muted()),
+                );
+                ui.label(egui::RichText::new("STUN-серверы (по одному в строке)").small());
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.settings_stun)
+                        .desired_rows(2)
+                        .desired_width(320.0)
+                        .hint_text("stun:stun.l.google.com:19302"),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("TURN URL");
+                    ui.add_sized(
+                        [230.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.settings_turn_url)
+                            .hint_text("turn:host:3478"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("TURN логин");
+                    ui.add_sized(
+                        [200.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.settings_turn_user),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("TURN пароль");
+                    ui.add_sized(
+                        [200.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.settings_turn_pass).password(true),
+                    );
+                });
+
                 ui.label(egui::RichText::new("Каталог данных").color(self.theme.muted()));
                 ui.monospace(self.data_dir.display().to_string());
                 ui.add_space(6.0);
@@ -1591,6 +1631,16 @@ impl ChatApp {
         } else {
             Some(self.settings_output.clone())
         };
+        self.cfg.stun_servers = self
+            .settings_stun
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        self.cfg.turn_url = none_if_empty(&self.settings_turn_url);
+        self.cfg.turn_username = none_if_empty(&self.settings_turn_user);
+        self.cfg.turn_password = none_if_empty(&self.settings_turn_pass);
         self.cfg.sound_ringtone = none_if_empty(&self.settings_sound_ringtone);
         self.cfg.sound_ringback = none_if_empty(&self.settings_sound_ringback);
         self.cfg.sound_accept = none_if_empty(&self.settings_sound_accept);
@@ -1607,6 +1657,8 @@ impl ChatApp {
                         self.cfg.audio_input.clone(),
                         self.cfg.audio_output.clone(),
                     );
+                    let ice = self.ice_config();
+                    client.set_ice_servers(ice);
                     let _ = self.block_on(client.set_presence(PresenceStatus::Online));
                 }
                 self.refresh_members();

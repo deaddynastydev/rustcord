@@ -5,9 +5,12 @@
 //! in RTP. SDP offer/answer strings are exchanged by the caller.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::large_futures)]
 
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::format::Codec;
@@ -17,6 +20,13 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use thiserror::Error;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+
+mod stun;
+mod turn;
+
+pub use stun::binding as stun_probe;
+pub use stun::parse_server;
+pub use turn::{TurnClient, TurnError};
 
 use rustcord_voice::ulaw;
 
@@ -53,10 +63,31 @@ pub enum WebRtcEvent {
     Disconnected,
 }
 
+/// ICE servers for NAT traversal.
+#[derive(Debug, Clone, Default)]
+pub struct IceConfig {
+    /// `stun:host:port` entries used to discover the public mapping.
+    pub stun_servers: Vec<String>,
+    /// Optional TURN relay with long-term credentials.
+    pub turn: Option<TurnServer>,
+}
+
+/// TURN credentials (`turn:host:port`).
+#[derive(Debug, Clone)]
+pub struct TurnServer {
+    /// Server URI.
+    pub url: String,
+    /// Long-term credential username.
+    pub username: String,
+    /// Long-term credential password.
+    pub password: String,
+}
+
 /// A WebRTC audio session.
 pub struct WebRtcSession {
     rtc: Rtc,
     socket: UdpSocket,
+    turn: Option<TurnClient>,
     pending: Option<str0m::change::SdpPendingOffer>,
     mid: Option<Mid>,
     pt: Option<Pt>,
@@ -70,7 +101,7 @@ impl WebRtcSession {
     ///
     /// # Errors
     /// Binding the UDP socket or creating the offer failed.
-    pub async fn caller(bind: SocketAddr) -> Result<(Self, String)> {
+    pub async fn caller(bind: SocketAddr, ice: &IceConfig) -> Result<(Self, String)> {
         let socket = UdpSocket::bind(bind).await?;
         let addr = socket.local_addr()?;
         let mut rtc = Rtc::builder()
@@ -78,6 +109,7 @@ impl WebRtcSession {
             .enable_opus(false, false)
             .build(Instant::now());
         add_host_candidate(&mut rtc, addr)?;
+        let turn = gather_ice(&mut rtc, &socket, addr, ice).await;
 
         let mut api = rtc.sdp_api();
         let mid = api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
@@ -89,6 +121,7 @@ impl WebRtcSession {
             Self {
                 rtc,
                 socket,
+                turn,
                 pending: Some(pending),
                 mid: Some(mid),
                 pt: None,
@@ -104,7 +137,7 @@ impl WebRtcSession {
     ///
     /// # Errors
     /// Binding the UDP socket failed.
-    pub async fn callee(bind: SocketAddr) -> Result<Self> {
+    pub async fn callee(bind: SocketAddr, ice: &IceConfig) -> Result<Self> {
         let socket = UdpSocket::bind(bind).await?;
         let addr = socket.local_addr()?;
         let mut rtc = Rtc::builder()
@@ -112,9 +145,11 @@ impl WebRtcSession {
             .enable_opus(false, false)
             .build(Instant::now());
         add_host_candidate(&mut rtc, addr)?;
+        let turn = gather_ice(&mut rtc, &socket, addr, ice).await;
         Ok(Self {
             rtc,
             socket,
+            turn,
             pending: None,
             mid: None,
             pt: None,
@@ -163,22 +198,51 @@ impl WebRtcSession {
     }
 
     /// Drives the session: ICE, DTLS, SRTP, and audio.
-    pub async fn run(
+    pub async fn run(self, audio_in: mpsc::Receiver<Vec<i16>>, events: mpsc::Sender<WebRtcEvent>) {
+        self.run_with_stop(audio_in, events, Arc::new(AtomicBool::new(false)))
+            .await;
+    }
+
+    /// Like [`Self::run`], but stops when `stop` is set. The client uses this to
+    /// tear a silent session down instead of leaving the microphone routed to a
+    /// dead transport.
+    pub async fn run_with_stop(
         mut self,
         mut audio_in: mpsc::Receiver<Vec<i16>>,
         events: mpsc::Sender<WebRtcEvent>,
+        stop: Arc<AtomicBool>,
     ) {
         self.events = Some(events.clone());
         let mut buf = vec![0u8; 2048];
+        let mut turn = self.turn.take();
+        let turn_server = turn.as_ref().map(TurnClient::server);
+        let turn_active = turn_server.is_some();
+        let mut turn_tick = tokio::time::interval(Duration::from_secs(60));
+        turn_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            if stop.load(Ordering::Relaxed) {
+                let _ = events.send(WebRtcEvent::Disconnected).await;
+                return;
+            }
             let timeout;
             loop {
                 match self.rtc.poll_output() {
                     Ok(Output::Transmit(transmit)) => {
-                        let _ = self
-                            .socket
-                            .send_to(&transmit.contents, transmit.destination)
-                            .await;
+                        if turn.is_some() && should_relay(transmit.destination) {
+                            let destination = transmit.destination;
+                            let payload = transmit.contents.to_vec();
+                            if let Some(turn) = turn.as_mut()
+                                && let Err(err) =
+                                    turn.send(&self.socket, destination, &payload).await
+                            {
+                                tracing::debug!(%err, "TURN send failed");
+                            }
+                        } else {
+                            let _ = self
+                                .socket
+                                .send_to(&transmit.contents, transmit.destination)
+                                .await;
+                        }
                     }
                     Ok(Output::Timeout(at)) => {
                         timeout = at;
@@ -195,6 +259,7 @@ impl WebRtcSession {
                 }
             }
 
+            let mut refresh_turn = false;
             let deadline = tokio::time::Instant::from_std(timeout);
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => {
@@ -206,11 +271,35 @@ impl WebRtcSession {
                 received = self.socket.recv_from(&mut buf) => {
                     if let Ok((len, from)) = received {
                         let local = self.socket.local_addr().unwrap_or(from);
-                        if let Ok(receive) = Receive::new(Protocol::Udp, from, local, &buf[..len]) {
+                        if turn_server == Some(from) {
+                            // Media relayed by TURN: attribute it to the peer,
+                            // not to the relay server.
+                            if let Some((peer, payload)) =
+                                turn.as_ref().and_then(|turn| turn.receive(&buf[..len]))
+                                && let Ok(receive) =
+                                    Receive::new(Protocol::Udp, peer, local, &payload)
+                            {
+                                let _ = self
+                                    .rtc
+                                    .handle_input(Input::Receive(Instant::now(), receive));
+                            }
+                        } else if let Ok(receive) =
+                            Receive::new(Protocol::Udp, from, local, &buf[..len])
+                        {
                             let _ = self.rtc.handle_input(Input::Receive(Instant::now(), receive));
                         }
                     }
                 }
+                _ = turn_tick.tick(), if turn_active => {
+                    refresh_turn = true;
+                }
+            }
+
+            if refresh_turn
+                && let Some(turn) = turn.as_mut()
+                && let Err(err) = turn.refresh_if_needed(&self.socket).await
+            {
+                tracing::debug!(%err, "TURN refresh failed");
             }
 
             if self.rtc.is_connected() && !self.connected {
@@ -279,6 +368,62 @@ impl WebRtcSession {
             }
             Err(err) => tracing::debug!(%err, "webrtc write failed"),
         }
+    }
+}
+
+/// Discovers NAT mappings and allocates a TURN relay when configured.
+async fn gather_ice(
+    rtc: &mut Rtc,
+    socket: &UdpSocket,
+    local: SocketAddr,
+    ice: &IceConfig,
+) -> Option<TurnClient> {
+    for uri in &ice.stun_servers {
+        let Some(server) = stun::parse_server(uri) else {
+            tracing::debug!(%uri, "unparsable STUN server");
+            continue;
+        };
+        let public = stun::binding(socket, server, Duration::from_millis(500)).await;
+        if let Some(public) = public {
+            tracing::info!(%public, %server, "STUN server-reflexive candidate");
+            if let Ok(candidate) = Candidate::server_reflexive(public, local, "udp") {
+                let _ = rtc.add_local_candidate(candidate);
+            }
+            break;
+        }
+        tracing::debug!(%server, "STUN binding timed out");
+    }
+
+    let Some(turn_cfg) = &ice.turn else {
+        return None;
+    };
+    let Some(server) = stun::parse_server(&turn_cfg.url) else {
+        tracing::warn!(url = %turn_cfg.url, "unparsable TURN url");
+        return None;
+    };
+    match TurnClient::allocate(socket, server, &turn_cfg.username, &turn_cfg.password).await {
+        Ok(turn) => {
+            let relay = turn.relay_addr();
+            tracing::info!(%server, %relay, "TURN relay allocated");
+            if let Ok(candidate) = Candidate::relayed(relay, local, "udp") {
+                let _ = rtc.add_local_candidate(candidate);
+            }
+            Some(turn)
+        }
+        Err(err) => {
+            tracing::warn!(%err, "TURN allocation failed; direct media only");
+            None
+        }
+    }
+}
+
+/// Sends through TURN only when the destination is not on the local network:
+/// private and loopback addresses are reachable directly, public ones are more
+/// likely to need the relay.
+fn should_relay(destination: SocketAddr) -> bool {
+    match destination.ip() {
+        std::net::IpAddr::V4(ip) => !(ip.is_private() || ip.is_loopback() || ip.is_link_local()),
+        std::net::IpAddr::V6(ip) => !ip.is_loopback(),
     }
 }
 

@@ -35,3 +35,4 @@ mod state;
 pub use client::{CallSnapshot, CallStatus, Client, ClientEvent, Diagnostics, VoiceRoomSnapshot};
 pub use config::ClientConfig;
 pub use error::ClientError;
+pub use rustcord_webrtc::{IceConfig, TurnServer};

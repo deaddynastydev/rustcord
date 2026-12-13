@@ -171,6 +171,10 @@ pub struct ChatApp {
     /// Live microphone/speaker check, only while the settings window is open.
     tester: Option<crate::tester::AudioTester>,
     tester_error: Option<String>,
+    settings_stun: String,
+    settings_turn_url: String,
+    settings_turn_user: String,
+    settings_turn_pass: String,
     /// `Some(draft)` while the inline new-channel field is open.
     new_channel: Option<String>,
 
@@ -284,6 +288,10 @@ impl ChatApp {
             settings_sound_hangup: String::new(),
             tester: None,
             tester_error: None,
+            settings_stun: String::new(),
+            settings_turn_url: String::new(),
+            settings_turn_user: String::new(),
+            settings_turn_pass: String::new(),
             new_channel: None,
             toasts: Vec::new(),
             gif_open: false,
@@ -381,6 +389,8 @@ impl ChatApp {
             old.abort();
         }
         self.bridge = Some(bridge);
+        let ice = self.ice_config();
+        client.set_ice_servers(ice);
         self.client = Some(client);
         self.screen = landing;
         self.members = Vec::new();
@@ -605,6 +615,32 @@ impl ChatApp {
         }
     }
 
+    /// STUN/TURN configuration derived from the persisted settings.
+    fn ice_config(&self) -> rustcord_client::IceConfig {
+        let stun = self
+            .cfg
+            .stun_servers
+            .iter()
+            .map(|server| server.trim().to_owned())
+            .filter(|server| !server.is_empty())
+            .collect::<Vec<_>>();
+        let turn = self
+            .cfg
+            .turn_url
+            .as_ref()
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty())
+            .map(|url| rustcord_client::TurnServer {
+                url,
+                username: self.cfg.turn_username.clone().unwrap_or_default(),
+                password: self.cfg.turn_password.clone().unwrap_or_default(),
+            });
+        rustcord_client::IceConfig {
+            stun_servers: stun,
+            turn,
+        }
+    }
+
     /// Fills the settings form from the config and shows the window.
     fn open_settings(&mut self) {
         self.settings_name.clone_from(&self.cfg.display_name);
@@ -618,6 +654,10 @@ impl ChatApp {
         self.settings_sound_hangup = self.cfg.sound_hangup.clone().unwrap_or_default();
         self.settings_input = self.cfg.audio_input.clone().unwrap_or_default();
         self.settings_output = self.cfg.audio_output.clone().unwrap_or_default();
+        self.settings_stun = self.cfg.stun_servers.join("\n");
+        self.settings_turn_url = self.cfg.turn_url.clone().unwrap_or_default();
+        self.settings_turn_user = self.cfg.turn_username.clone().unwrap_or_default();
+        self.settings_turn_pass = self.cfg.turn_password.clone().unwrap_or_default();
         self.input_devices = rustcord_voice::input_devices();
         self.output_devices = rustcord_voice::output_devices();
         self.tester_error = None;

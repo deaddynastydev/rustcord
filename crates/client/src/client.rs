@@ -21,7 +21,7 @@ use rustcord_store::Store;
 use rustcord_voice::codec::{VoiceCodec, VoiceDecoder, VoiceEncoder, codec_for_network};
 use rustcord_voice::{AudioConfig, AudioEngine};
 use rustcord_vpn as vpn;
-use rustcord_webrtc::{WebRtcEvent, WebRtcSession};
+use rustcord_webrtc::{IceConfig, WebRtcEvent, WebRtcSession};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -132,6 +132,8 @@ pub(crate) struct Inner {
     pub blobs_dir: PathBuf,
     pub secret: [u8; 32],
     pub audio: Mutex<AudioConfig>,
+    /// STUN/TURN servers used by 1:1 calls.
+    pub ice: Mutex<IceConfig>,
     pub shutdown_tx: watch::Sender<bool>,
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
     /// The optional TUN tunnel: writer plus the reader task.
@@ -407,6 +409,7 @@ impl Client {
             state,
             blobs_dir,
             secret,
+            ice: Mutex::new(default_ice_config()),
             audio: Mutex::new(AudioConfig {
                 input: cfg.audio_input.clone(),
                 output: cfg.audio_output.clone(),
@@ -724,6 +727,23 @@ impl Client {
             .events
             .send(ClientEvent::CallEnded { peer })
             .await;
+    }
+
+    /// Replaces the STUN/TURN configuration used by the next call.
+    pub fn set_ice_servers(&self, config: IceConfig) {
+        if let Ok(mut ice) = self.inner.ice.lock() {
+            *ice = config;
+        }
+    }
+
+    /// Current STUN/TURN configuration.
+    #[must_use]
+    pub fn ice_servers(&self) -> IceConfig {
+        self.inner
+            .ice
+            .lock()
+            .map(|ice| ice.clone())
+            .unwrap_or_default()
     }
 
     /// Updates the preferred microphone/speaker for future calls and rooms.
@@ -1491,55 +1511,95 @@ fn launch_webrtc(
 ) -> WebRtcHandle {
     let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<WebRtcEvent>(64);
-    let session_task = tokio::spawn(session.run(audio_rx, event_tx));
-    let watchdog_active = Arc::clone(&active);
-    let watchdog_last = Arc::clone(&last_audio);
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_task = tokio::spawn(session.run_with_stop(audio_rx, event_tx, Arc::clone(&stop)));
+    let forward_stop = Arc::clone(&stop);
+
     let forward = tokio::spawn(async move {
-        while let Some(event) = event_rx.recv().await {
-            match event {
-                WebRtcEvent::Connected => {
-                    if let Ok(mut slot) = slot.lock() {
-                        *slot = Some(audio_tx.clone());
+        let mut connected_at: Option<u64> = None;
+        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                event = event_rx.recv() => {
+                    match event {
+                        Some(WebRtcEvent::Connected) => {
+                            connected_at = Some(monotonic_ms());
+                            // Route the microphone into DTLS/SRTP right away so
+                            // the peer has media to lock on to, but keep the
+                            // transport "inactive" until real audio arrives.
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(audio_tx.clone());
+                            }
+                            tracing::info!("WebRTC transport connected");
+                        }
+                        Some(WebRtcEvent::Audio(pcm)) => {
+                            last_audio.store(monotonic_ms(), Ordering::Relaxed);
+                            if !active.swap(true, Ordering::Relaxed) {
+                                tracing::info!("WebRTC audio flowing; switching from overlay");
+                            }
+                            engine.mix(&pcm);
+                        }
+                        Some(WebRtcEvent::Disconnected) | None => break,
                     }
-                    active.store(true, Ordering::Relaxed);
-                    tracing::info!("WebRTC transport connected");
                 }
-                WebRtcEvent::Audio(pcm) => {
-                    last_audio.store(monotonic_ms(), Ordering::Relaxed);
-                    engine.mix(&pcm);
-                }
-                WebRtcEvent::Disconnected => {
-                    if let Ok(mut slot) = slot.lock() {
-                        *slot = None;
+                _ = ticker.tick(), if connected_at.is_some() => {
+                    let last = last_audio.load(Ordering::Relaxed);
+                    let reference = if last == 0 {
+                        connected_at.unwrap_or_else(monotonic_ms)
+                    } else {
+                        last
+                    };
+                    if monotonic_ms().saturating_sub(reference) > 2_000 {
+                        tracing::warn!(
+                            "WebRTC connected but no media for 2s; overlay audio takes over"
+                        );
+                        break;
                     }
-                    active.store(false, Ordering::Relaxed);
-                    tracing::info!("WebRTC audio disconnected; overlay fallback");
                 }
             }
         }
+
+        // Whatever happened, the microphone must go back to the overlay encoder:
+        // a stale slot would keep swallowing every captured frame.
+        if let Ok(mut slot) = slot.lock() {
+            *slot = None;
+        }
+        active.store(false, Ordering::Relaxed);
+        forward_stop.store(true, Ordering::Relaxed);
+        tracing::info!("WebRTC session closed; microphone back on overlay");
     });
-    // A connected ICE/DTLS pair that never delivers media must not silence the
-    // call: fall back to the encrypted overlay after two seconds of silence.
-    let watchdog = {
-        let active = watchdog_active;
-        let last_audio = watchdog_last;
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(750)).await;
-                if !active.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let last = last_audio.load(Ordering::Relaxed);
-                if last == 0 || monotonic_ms().saturating_sub(last) > 2_000 {
-                    active.store(false, Ordering::Relaxed);
-                    tracing::warn!("WebRTC silent; overlay audio takes over");
-                }
-            }
-        })
-    };
+
     WebRtcHandle {
-        tasks: vec![session_task, forward, watchdog],
+        tasks: vec![session_task, forward],
     }
+}
+
+/// Snapshot of the configured ICE servers.
+fn ice_config(inner: &Inner) -> IceConfig {
+    inner.ice.lock().map(|ice| ice.clone()).unwrap_or_default()
+}
+
+/// Public STUN by default; TURN stays opt-in because it needs credentials.
+fn default_ice_config() -> IceConfig {
+    IceConfig {
+        stun_servers: vec![
+            "stun:stun.cloudflare.com:3478".to_owned(),
+            "stun:stun.nextcloud.com:3478".to_owned(),
+            "stun:stun.l.google.com:19302".to_owned(),
+        ],
+        turn: None,
+    }
+}
+
+/// Convenience for building a TURN entry from settings.
+#[must_use]
+/// Stable 64-bit key for per-peer playback buffers.
+fn peer_key(node: NodeId) -> u64 {
+    let bytes = node.as_bytes();
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
 }
 
 /// Monotonic milliseconds since process start.
@@ -1679,7 +1739,8 @@ async fn handle_call_signal(
             if start {
                 let muted = guard.as_ref().is_some_and(|call| call.muted);
                 let (engine, task, slot) = start_audio(inner, from, session, muted)?;
-                let webrtc_pair = match WebRtcSession::caller(webrtc_bind()).await {
+                let ice = inner.ice.lock().map(|ice| ice.clone()).unwrap_or_default();
+                let webrtc_pair = match WebRtcSession::caller(webrtc_bind(), &ice).await {
                     Ok((webrtc, offer)) => Some((webrtc, offer)),
                     Err(err) => {
                         tracing::debug!(%err, "WebRTC caller setup failed; overlay audio only");
@@ -1716,7 +1777,8 @@ async fn handle_call_signal(
             let mut guard = inner.call.lock().await;
             if let Some(call) = guard.as_mut()
                 && call.peer == from
-                && let Ok(mut webrtc) = WebRtcSession::callee(webrtc_bind()).await
+                && let Ok(mut webrtc) =
+                    WebRtcSession::callee(webrtc_bind(), &ice_config(inner)).await
                 && let Ok(answer) = webrtc.accept_offer(&offer)
             {
                 let _ = inner
@@ -1836,6 +1898,7 @@ async fn handle_overlay_event(inner: &Inner, event: OverlayEvent) -> Result<(), 
             {
                 let mut room_guard = inner.room.lock().await;
                 if let Some(room) = room_guard.as_mut() {
+                    room.audio.drop_peer(peer_key(node));
                     if let Ok(mut peers) = room.peers.lock() {
                         peers.remove(&node);
                     }
@@ -2012,7 +2075,7 @@ async fn handle_frame(inner: &Inner, from: NodeId, frame: Frame) -> Result<(), C
                     }
                     room.last_seq.insert(from, seq);
                     let samples = room.decoders.entry(from).or_default().decode(&payload);
-                    room.audio.mix(&samples);
+                    room.audio.mix_from(peer_key(from), &samples);
                     handled = true;
                 }
             }
@@ -2067,6 +2130,7 @@ async fn handle_frame(inner: &Inner, from: NodeId, frame: Frame) -> Result<(), C
             if let Some(room) = guard.as_mut()
                 && room.channel == channel
             {
+                room.audio.drop_peer(peer_key(from));
                 if let Ok(mut peers) = room.peers.lock() {
                     peers.remove(&from);
                 }

@@ -28,6 +28,15 @@ pub struct NetworkProfile {
     pub created_at: i64,
 }
 
+/// Public STUN servers used until the user changes them.
+fn default_stun_servers() -> Vec<String> {
+    vec![
+        "stun:stun.cloudflare.com:3478".to_owned(),
+        "stun:stun.nextcloud.com:3478".to_owned(),
+        "stun:stun.l.google.com:19302".to_owned(),
+    ]
+}
+
 /// The user-visible configuration persisted across runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -52,6 +61,18 @@ pub struct AppConfig {
     /// Preferred speaker device name.
     #[serde(default)]
     pub audio_output: Option<String>,
+    /// STUN servers used for 1:1 calls.
+    #[serde(default = "default_stun_servers")]
+    pub stun_servers: Vec<String>,
+    /// Optional TURN relay URL.
+    #[serde(default)]
+    pub turn_url: Option<String>,
+    /// TURN username.
+    #[serde(default)]
+    pub turn_username: Option<String>,
+    /// TURN password.
+    #[serde(default)]
+    pub turn_password: Option<String>,
     /// Custom incoming ringtone (MP3/WAV/OGG path).
     #[serde(default)]
     pub sound_ringtone: Option<String>,

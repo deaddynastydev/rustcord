@@ -6,7 +6,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use rustcord_webrtc::{WebRtcEvent, WebRtcSession};
+use rustcord_webrtc::{IceConfig, WebRtcEvent, WebRtcSession};
 use tokio::sync::mpsc;
 
 fn bind() -> SocketAddr {
@@ -30,8 +30,12 @@ fn sample(phase: f64) -> i16 {
 
 #[tokio::test]
 async fn tone_travels_over_webrtc() {
-    let (mut offerer, offer) = WebRtcSession::caller(bind()).await.expect("caller");
-    let mut answerer = WebRtcSession::callee(bind()).await.expect("callee");
+    let (mut offerer, offer) = WebRtcSession::caller(bind(), &IceConfig::default())
+        .await
+        .expect("caller");
+    let mut answerer = WebRtcSession::callee(bind(), &IceConfig::default())
+        .await
+        .expect("callee");
     let answer = answerer.accept_offer(&offer).expect("offer");
     offerer.accept_answer(&answer).expect("answer");
 
